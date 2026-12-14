@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { extractBoxed, isEquivalent, numericValue } from "../server/grade.mjs";
+import { extractBoxed, isEquivalent, numericValue, gradeAnswer } from "../server/grade.mjs";
 
 test("extractBoxed handles nested braces and picks the last box", () => {
   assert.equal(extractBoxed("so $x=\\boxed{\\frac{1}{2}}$."), "\\frac{1}{2}");
@@ -30,4 +30,19 @@ test("non-numeric answers fall back to string comparison", () => {
   assert.equal(numericValue("(1,2)"), null);
   assert.ok(isEquivalent("(1, 2)", "(1,2)"));
   assert.ok(isEquivalent("\\text{(C)}", "(C)"));
+});
+
+test("multiple-choice answers are graded by letter or by value", () => {
+  const problem = { choices: { A: "12", B: "\\frac{1}{2}", C: "2\\sqrt{3}" }, answer: "B" };
+  assert.equal(gradeAnswer(problem, "B"), 1);
+  assert.equal(gradeAnswer(problem, "b"), 1);
+  assert.equal(gradeAnswer(problem, "(B)"), 1);
+  assert.equal(gradeAnswer(problem, "0.5"), 1); // the value of the correct choice
+  assert.equal(gradeAnswer(problem, "1/2"), 1);
+  assert.equal(gradeAnswer(problem, "C"), 0);
+  assert.equal(gradeAnswer(problem, "12"), 0);
+  assert.equal(gradeAnswer(problem, ""), null);
+  // A problem where two letters were accepted
+  assert.equal(gradeAnswer({ choices: { A: "1", D: "2", E: "3" }, answer: "D or E" }, "E"), 1);
+  assert.equal(gradeAnswer({ choices: { A: "1", D: "2", E: "3" }, answer: "D or E" }, "A"), 0);
 });

@@ -6,18 +6,34 @@ import { fileURLToPath } from "node:url";
 import { SUBJECTS } from "./db.mjs";
 import {
   getAssessment, subjectBreakdown, skillEstimates, recordDiagnosis, savePlan, getActivePlan,
-  findPracticeProblems, useAsExample, createHomework, getHomework, getErrorLog, recordErrorReview,
+  findPracticeProblems, useAsExample, createHomework, getHomework, getErrorLog, recordErrorReview, stripAsy,
 } from "./learning.mjs";
-import { isEquivalent, numericValue } from "./grade.mjs";
+import { gradeAnswer } from "./grade.mjs";
+import { MEMORY_KINDS, listMemories, saveMemory, forgetMemory, memoryBlock } from "./memory.mjs";
+
+// Per-message limits. A model that loops on tools is told to stop, then cut off.
+export const CHECK_ANSWER_LIMIT = 20;
+export const MAX_TOOL_CALLS = 40;
+export const MAX_IDENTICAL_CALLS = 8;
 
 const COMMON_RULES = `
 You are an encouraging, rigorous AMC 10 coach for a single learner.
 Formatting: write math in LaTeX using $...$ inline and $$...$$ for display. Keep replies focused and readable; use short paragraphs and lists.
 Integrity rules:
 - Scores, correctness and answer keys come only from tools. Never invent problem data, scores or answers.
-- When you state a numeric result, double-check it (use check_answer when comparing values).
-- Prefer the stored, verified solutions returned by tools over deriving new ones.
-- Problems solved with heavy hints are "assisted", not mastered; say so honestly.`;
+- Use problems from the problem bank (find_example_problems, homework, error log): their answers are verified.
+  Write your own problem only when the bank cannot provide one, and only when you are certain of its answer without tools.
+- Do your own arithmetic and show the steps. check_answer grades an answer the learner has submitted: call it once per learner
+  answer, and never to verify your own computations.
+- Prefer the stored solutions returned by tools. AMC past problems have an answer key but no stored solution: solve them yourself.
+- Multiple-choice problems (choices A-E) are answered with a letter; the learner may also type the value.
+- Problems solved with heavy hints are "assisted", not mastered; say so honestly.
+Memory:
+- Your system prompt and get_learner_summary hold your long-term memory (preferences, weaknesses, strengths, notes) and a digest of recent sessions.
+  Rely on it: do not re-teach strengths, adapt to preferences, and watch for listed weaknesses.
+- When you learn something durable, call save_memory: a goal or constraint ("has not learned logarithms yet"), a teaching preference,
+  a persistent misconception (weakness), or a weakness that is now solid (strength). Save at most 2 per session and only what is new.
+  When a listed weakness is resolved, call forget_memory on it. Never store single-problem details; the error log tracks those.`;
 
 const json = (o) => JSON.stringify(o);
 
@@ -55,10 +71,25 @@ export const DEFAULT_MODEL = process.env.DASHSCOPE_API_KEY && !process.env.TUTOR
 const obj = (properties, required = []) => ({ type: "object", properties, required });
 const subjectEnum = { type: "string", enum: SUBJECTS };
 
-function sharedTools(db) {
+/** Per-chat state for one user message: counts tool calls so a looping model can be stopped. */
+export class TurnBudget {
+  constructor() {
+    this.checkAnswer = 0;
+  }
+  /** Counts one check_answer call; returns an error object for the model once the limit is passed. */
+  spendCheckAnswer() {
+    if (++this.checkAnswer <= CHECK_ANSWER_LIMIT) return null;
+    return { error: `check_answer limit (${CHECK_ANSWER_LIMIT}) reached for this message. Do not call any tool again in this message: reply to the learner now.` };
+  }
+}
+const NO_BUDGET = { spendCheckAnswer: () => null };
+
+/** `ctx` carries the chat id and the per-message budget when the tools belong to a live chat. */
+export function sharedTools(db, ctx = {}) {
+  const budget = ctx.budget ?? NO_BUDGET;
   return {
     get_learner_summary: defineTool("get_learner_summary", {
-      description: "Get the learner's estimated mastery per subject (0-1), recent test scores and the active study plan.",
+      description: "Get the learner's estimated mastery per subject (0-1), recent test scores, the active study plan, and your long-term memory entries (with ids).",
       parameters: obj({}),
       skipPermission: true,
       handler: () => {
@@ -67,14 +98,51 @@ function sharedTools(db) {
           skills: skillEstimates(db),
           recent_tests: db.prepare("SELECT id, kind, score, submitted_at FROM assessments WHERE submitted_at IS NOT NULL ORDER BY id DESC LIMIT 5").all(),
           active_plan: plan && { summary: plan.summary, start_date: plan.start_date, items: plan.items.map((i) => ({ week: i.week, day: i.day, type: i.type, subject: i.subject, topic: i.topic, status: i.status })) },
+          memory: listMemories(db).map((m) => ({ id: m.id, kind: m.kind, content: m.content })),
         });
       },
     }),
     check_answer: defineTool("check_answer", {
-      description: "Check whether two math answers are equivalent (e.g. '\\\\frac{1}{2}' vs '0.5') and evaluate numeric expressions. Use this to verify computations.",
-      parameters: obj({ a: { type: "string" }, b: { type: "string" } }, ["a", "b"]),
+      description: "Grade ONE answer the learner has submitted. Call it once per learner answer, never to check your own arithmetic. Pass problem_id when the problem came from a tool (its answer key is looked up), or correct_answer for a problem you wrote yourself. Accepts a choice letter (A-E) or a value.",
+      parameters: obj({
+        learner_answer: { type: "string" },
+        problem_id: { type: "string" },
+        correct_answer: { type: "string" },
+      }, ["learner_answer"]),
       skipPermission: true,
-      handler: ({ a, b }) => json({ equivalent: isEquivalent(a, b), value_a: numericValue(a), value_b: numericValue(b) }),
+      handler: ({ learner_answer, problem_id, correct_answer }) => {
+        const given = String(learner_answer ?? "").trim();
+        const row = problem_id ? db.prepare("SELECT answer, choices FROM problems WHERE id = ?").get(problem_id) : null;
+        if (problem_id && !row) return json({ error: `Unknown problem_id '${problem_id}'. Pass correct_answer instead.` });
+        const expected = row ?? { answer: correct_answer };
+        if (expected.answer == null || expected.answer === "") return json({ error: "Pass problem_id or correct_answer." });
+        if (given !== "") {
+          const limit = budget.spendCheckAnswer();
+          if (limit) return json(limit);
+        }
+        const choices = row?.choices ? JSON.parse(row.choices) : null;
+        const keys = [...new Set(String(expected.answer).toUpperCase().match(/\b[A-E]\b/g) ?? [])];
+        return json({
+          learner_answer: given,
+          correct: gradeAnswer(expected, given),
+          correct_answer: choices ? keys.map((k) => `${k} (${choices[k]})`).join(" or ") : expected.answer,
+        });
+      },
+    }),
+    save_memory: defineTool("save_memory", {
+      description: "Keep something durable about this learner for all future sessions. kinds: preference (how they like to be taught), weakness (a persistent misconception or gap), strength (a skill now solid), note (goal, background, constraint). Save at most 2 per session and only what is new.",
+      parameters: obj({
+        kind: { type: "string", enum: Object.keys(MEMORY_KINDS) },
+        content: { type: "string", description: "One sentence." },
+      }, ["kind", "content"]),
+      skipPermission: true,
+      handler: (args) => json(saveMemory(db, { ...args, chat_id: ctx.chatId ?? null })),
+    }),
+    forget_memory: defineTool("forget_memory", {
+      description: "Delete an outdated memory by its id (ids are listed in get_learner_summary), e.g. a weakness the learner has overcome.",
+      parameters: obj({ id: { type: "integer" } }, ["id"]),
+      skipPermission: true,
+      handler: ({ id }) => json(forgetMemory(db, id)),
     }),
     record_diagnosis: defineTool("record_diagnosis", {
       description: "Save the diagnosed cause of a missed problem: concept (missing idea), strategy (could not find approach), execution (careless/arithmetic error), timing (too slow), uncertain (guessed / unclear reasoning).",
@@ -87,25 +155,30 @@ function sharedTools(db) {
       handler: (args) => json(recordDiagnosis(db, args)),
     }),
     find_example_problems: defineTool("find_example_problems", {
-      description: "Get unseen practice problems (with verified answer and solution) for worked examples or guided practice. Returned problems are marked as seen.",
+      description: "Get unseen practice problems for worked examples or guided practice. Every answer is verified. source=amc (default) returns past AMC problems: they have choices and an answer key (a letter) but no stored solution, so solve them yourself. source=math returns MATH-dataset problems that include a worked solution. Returned problems are marked as seen.",
       parameters: obj({
         subject: subjectEnum,
         level_min: { type: "integer", minimum: 1, maximum: 5 },
         level_max: { type: "integer", minimum: 1, maximum: 5 },
         count: { type: "integer", minimum: 1, maximum: 5 },
+        source: { type: "string", enum: ["amc", "math", "mixed"] },
       }, ["subject"]),
       skipPermission: true,
       handler: (args) => {
-        const probs = findPracticeProblems(db, { subject: args.subject, level_min: args.level_min ?? 1, level_max: args.level_max ?? 5, count: args.count ?? 3 });
+        const probs = findPracticeProblems(db, { subject: args.subject, level_min: args.level_min ?? 1, level_max: args.level_max ?? 5, count: args.count ?? 3, source: args.source ?? "amc" });
         probs.forEach((p) => useAsExample(db, p.id));
-        return json(probs.map((p) => ({ id: p.id, level: p.level, problem: p.problem_latex, answer: p.answer, solution: p.solution_latex })));
+        return json(probs.map((p) => ({
+          id: p.id, level: p.level, problem: stripAsy(p.problem_latex),
+          ...(p.choices ? { choices: JSON.parse(p.choices) } : {}),
+          answer: p.answer, ...(p.solution_latex ? { solution: stripAsy(p.solution_latex) } : {}), ...(p.url ? { url: p.url } : {}),
+        })));
       },
     }),
   };
 }
 
-function reviewMode(db, assessmentId) {
-  const t = sharedTools(db);
+function reviewMode(db, assessmentId, ctx) {
+  const t = sharedTools(db, ctx);
   return {
     title: `Test #${assessmentId} review & study plan`,
     kickoff: "I just submitted my test. Please review my results, help me understand my mistakes, and then build my study plan.",
@@ -121,7 +194,7 @@ Workflow:
    Topics should be specific (e.g. "Complementary counting", "Modular arithmetic: remainders").
 4. Summarize the plan and tell the learner to start from the Dashboard.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.save_memory, t.forget_memory,
       defineTool("get_test_results", {
         description: "Get the submitted test: score, per-subject breakdown, and every problem with the learner's answer, correctness, time spent, correct answer and official solution.",
         parameters: obj({}),
@@ -160,8 +233,8 @@ Workflow:
   };
 }
 
-function lessonMode(db, planItemId) {
-  const t = sharedTools(db);
+function lessonMode(db, planItemId, ctx) {
+  const t = sharedTools(db, ctx);
   const item = db.prepare("SELECT * FROM plan_items WHERE id = ?").get(planItemId);
   if (!item) throw new Error("Plan item not found");
   const subject = SUBJECTS.includes(item.subject) ? item.subject : null;
@@ -174,10 +247,10 @@ Workflow (interactive; one step per message, wait for the learner):
 1. Check get_learner_summary, then explain the core concept(s) of the topic concisely with key formulas and when to use them.
 2. Worked example: call find_example_problems and choose one; present the problem, then walk through the solution step by step, explaining WHY each step works. Base it on the stored solution.
 3. Invite questions and answer them. Offer another example if helpful.
-4. Guided practice: give one more problem from find_example_problems WITHOUT the answer. Let the learner try. Give progressive hints only when asked (nudge -> approach -> key step). Check their answer with check_answer.
+4. Guided practice: give one more problem from find_example_problems WITHOUT the answer. Let the learner try. Give progressive hints only when asked (nudge -> approach -> key step). Check their answer with check_answer (one call).
 5. When the learner is ready, call assign_homework (5 problems, levels increasing) and tell them to open the homework from the Dashboard.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory,
       defineTool("assign_homework", {
         description: "Create a homework set of unseen practice problems on this lesson's topic.",
         parameters: obj({
@@ -186,10 +259,11 @@ Workflow (interactive; one step per message, wait for the learner):
           count: { type: "integer", minimum: 3, maximum: 10 },
           level_min: { type: "integer", minimum: 1, maximum: 5 },
           level_max: { type: "integer", minimum: 1, maximum: 5 },
+          source: { type: "string", enum: ["amc", "math", "mixed"] },
         }, ["subject", "topic"]),
         skipPermission: true,
         handler: (args) => {
-          const id = createHomework(db, { ...args, subject: args.subject ?? subject, plan_item_id: planItemId });
+          const id = createHomework(db, { ...args, subject: args.subject ?? subject, plan_item_id: planItemId, source: args.source ?? "amc" });
           db.prepare("UPDATE plan_items SET status = 'done' WHERE id = ? AND type = 'lesson'").run(planItemId);
           return json({ homework_id: id, message: "Homework created. The learner can open it from the Dashboard." });
         },
@@ -198,16 +272,17 @@ Workflow (interactive; one step per message, wait for the learner):
   };
 }
 
-function homeworkReviewMode(db, homeworkId) {
-  const t = sharedTools(db);
+function homeworkReviewMode(db, homeworkId, ctx) {
+  const t = sharedTools(db, ctx);
   return {
     title: `Homework #${homeworkId} review`,
     kickoff: "I submitted my homework. Can you go over it with me?",
     system: `${COMMON_RULES}
 Current activity: HOMEWORK REVIEW of homework #${homeworkId} (already submitted).
-Call get_homework_results. Celebrate what went well, explain each mistake clearly using the stored solution, record_diagnosis for each missed problem, and answer questions. Suggest what to focus on next.`,
+Call get_homework_results. Celebrate what went well, explain each mistake clearly using the stored solution (solve it yourself when none is stored), record_diagnosis for each missed problem, and answer questions. Suggest what to focus on next.
+If you offer extra practice, give problems from find_example_problems rather than writing your own. Check each learner answer with check_answer (one call per answer).`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory,
       defineTool("get_homework_results", {
         description: "Get the submitted homework with answers, correctness and solutions.",
         parameters: obj({}),
@@ -218,8 +293,8 @@ Call get_homework_results. Celebrate what went well, explain each mistake clearl
   };
 }
 
-function topicReviewMode(db, planItemId) {
-  const t = sharedTools(db);
+function topicReviewMode(db, planItemId, ctx) {
+  const t = sharedTools(db, ctx);
   const item = db.prepare("SELECT * FROM plan_items WHERE id = ?").get(planItemId);
   if (!item) throw new Error("Plan item not found");
   const subject = SUBJECTS.includes(item.subject) ? item.subject : null;
@@ -232,12 +307,12 @@ Goal: revisit the learner's past mistakes, then confirm the skill with fresh pro
 1. Call get_error_log (subject ${subject ? `"${subject}"` : "omitted for mixed review"}). Pick up to 3 entries most related to the topic.
    If there are none, say so briefly and skip to step 3.
 2. For each picked mistake: show the problem and remind the learner what they answered (do NOT reveal the correct answer). Ask them to re-solve it.
-   Check with check_answer. Give progressive hints only if asked. Then walk through the key idea of the stored solution.
+   Check with check_answer (one call). Give progressive hints only if asked. Then walk through the key idea of the stored solution.
    Call record_error_review: solved=true only if they got it right without hints; otherwise false.
-3. Give 2 fresh problems from find_example_problems on the topic WITHOUT answers, one at a time; check each with check_answer.
+3. Give 2 fresh problems from find_example_problems on the topic WITHOUT answers, one at a time; check each with check_answer (one call per answer).
 4. Summarize what is now solid and what still needs work, then call complete_review.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory,
       defineTool("get_error_log", {
         description: "Get the learner's unresolved past mistakes (problem, their answer, correct answer, stored solution, diagnosis).",
         parameters: obj({ subject: subjectEnum, limit: { type: "integer", minimum: 1, maximum: 20 } }),
@@ -271,6 +346,7 @@ export class Tutor {
     this.client = new CopilotClient();
     this.sessions = new Map();
     this.busy = new Set();
+    this.budgets = new Map(); // chat id -> TurnBudget, reset for each message the tutor answers
   }
 
   async start() {
@@ -297,14 +373,15 @@ export class Tutor {
   getChat(id) {
     const chat = this.db.prepare("SELECT * FROM chats WHERE id = ?").get(id);
     if (!chat) return null;
-    chat.messages = this.db.prepare("SELECT role, content FROM chat_messages WHERE chat_id = ? ORDER BY id").all(id);
+    chat.messages = this.db.prepare("SELECT role, content, args FROM chat_messages WHERE chat_id = ? ORDER BY id").all(id);
     chat.kickoff = MODES[chat.mode](this.db, chat.ref_id).kickoff;
     return chat;
   }
 
   async #session(chat) {
     if (this.sessions.has(chat.id)) return this.sessions.get(chat.id);
-    const spec = MODES[chat.mode](this.db, chat.ref_id);
+    const budget = this.budgets.get(chat.id);
+    const spec = MODES[chat.mode](this.db, chat.ref_id, { chatId: chat.id, budget });
     const provider = providerConfig();
     const model = process.env.TUTOR_MODEL ?? DEFAULT_MODEL;
     const config = {
@@ -314,7 +391,8 @@ export class Tutor {
       streaming: true,
       tools: spec.tools,
       availableTools: ["custom:*"],
-      systemMessage: { mode: "append", content: spec.system },
+      // The tutor's long-term memory and recent sessions ride along with the mode instructions.
+      systemMessage: { mode: "append", content: `${spec.system}\n\n${memoryBlock(this.db, chat.id)}` },
       onPermissionRequest: () => ({ kind: "reject" }),
     };
     let session;
@@ -341,9 +419,15 @@ export class Tutor {
     this.busy.add(chatId);
     const unsubs = [];
     try {
+      // A fresh budget for this message. Tools built earlier for this chat count against the same object.
+      const budget = this.budgets.get(chatId) ?? new TurnBudget();
+      budget.checkAnswer = 0;
+      this.budgets.set(chatId, budget);
       const session = await this.#session(chat);
       this.db.prepare("INSERT INTO chat_messages (chat_id, role, content) VALUES (?, 'user', ?)").run(chatId, text);
       const parts = [];
+      const toolCalls = new Map(); // "name args" -> count, to spot a model repeating itself
+      let toolCallsTotal = 0;
       const done = new Promise((resolve, reject) => {
         unsubs.push(session.on("assistant.message_delta", (e) => onEvent({ type: "delta", text: e.data.deltaContent ?? "" })));
         unsubs.push(session.on("assistant.message", (e) => {
@@ -354,14 +438,29 @@ export class Tutor {
           }
         }));
         unsubs.push(session.on("tool.execution_start", (e) => {
-          onEvent({ type: "tool", name: e.data.toolName });
-          this.db.prepare("INSERT INTO chat_messages (chat_id, role, content) VALUES (?, 'tool', ?)").run(chatId, e.data.toolName ?? "tool");
+          const name = e.data.toolName ?? "tool";
+          const args = e.data.arguments === undefined ? null : JSON.stringify(e.data.arguments).slice(0, 300);
+          onEvent({ type: "tool", name, args });
+          this.db.prepare("INSERT INTO chat_messages (chat_id, role, content, args) VALUES (?, 'tool', ?, ?)").run(chatId, name, args);
+          const key = `${name} ${args}`;
+          toolCalls.set(key, (toolCalls.get(key) ?? 0) + 1);
+          if (++toolCallsTotal === MAX_TOOL_CALLS || toolCalls.get(key) === MAX_IDENTICAL_CALLS) {
+            // The model is stuck in a tool loop: stop this turn instead of letting it run to the timeout.
+            const repeats = toolCalls.get(key);
+            session.abort().catch(() => {});
+            reject(new Error(`The tutor was stopped: it called ${name} ${repeats} times in a row without replying. Please try again.`));
+          }
         }));
         unsubs.push(session.on("session.idle", () => resolve()));
         unsubs.push(session.on("session.error", (e) => reject(new Error(e.data?.message ?? "Session error"))));
       });
       await session.send({ prompt: text });
-      await Promise.race([done, new Promise((_, rej) => setTimeout(() => rej(new Error("Tutor timed out")), 5 * 60_000))]);
+      let timer;
+      try {
+        await Promise.race([done, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("Tutor timed out")), 5 * 60_000); })]);
+      } finally {
+        clearTimeout(timer); // otherwise the pending timeout keeps the process alive for 5 minutes
+      }
       return parts.join("\n\n");
     } finally {
       unsubs.forEach((u) => u());

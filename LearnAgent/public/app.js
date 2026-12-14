@@ -40,6 +40,28 @@ function rich(text) {
   return html;
 }
 
+const isChoice = (it) => !!it.choices;
+/** LaTeX rendered inline without the wrapping paragraph. */
+const inlineMath = (tex) => rich(`$${tex}$`).replace(/^<p>|<\/p>\n?$/g, "");
+
+/** Radio buttons for a multiple-choice problem. */
+function choiceInputs(it, selected) {
+  return `<div class="choices">${Object.entries(it.choices).map(([k, v]) => `
+    <label class="choice"><input type="radio" name="p-${esc(it.problem_id)}" data-pid="${it.problem_id}" value="${k}" ${selected === k ? "checked" : ""}>
+      <span class="letter">${k}</span><span>${inlineMath(v)}</span></label>`).join("")}</div>`;
+}
+
+/** "Your answer" / "Correct answer" line, plus the stored solution or a link to it. */
+function answerBlock(it, urlText) {
+  const correct = isChoice(it)
+    ? it.answer.split(/\s+or\s+/).map((l) => `<b>${l}</b> ${inlineMath(it.choices[l] ?? "")}`).join(" or ")
+    : inlineMath(it.answer);
+  const solution = it.solution
+    ? `<details><summary>Solution</summary><div class="solution">${rich(it.solution)}</div></details>`
+    : it.url ? `<p class="muted"><a href="${esc(it.url)}" target="_blank" rel="noopener">Solution not stored — view on AoPS ↗</a></p>` : "";
+  return `<p class="muted">Your answer: <b>${esc(it.given ?? "—")}</b> · Correct answer: ${correct}</p>${solution}`;
+}
+
 const fmtScore = (n) => (n == null ? "–" : Number(n).toFixed(1).replace(/\.0$/, ""));
 const statusPill = (c) => (c === 1 ? `<span class="pill ok">correct</span>` : c === 0 ? `<span class="pill bad">wrong</span>` : `<span class="pill blank">blank</span>`);
 
@@ -51,14 +73,19 @@ async function startChat(mode, refId) {
 // ---------- dashboard ----------
 async function renderDashboard() {
   const d = await api("/api/dashboard");
-  const pools = Object.fromEntries(d.pools.map((p) => [p.pool, p.n]));
+  const unseen = d.pools.filter((p) => p.pool === "assessment").map((p) => `${p.source === "AMC" ? "AMC" : "MATH"} ${p.n.toLocaleString()}`).join(" · ");
   const skills = [...d.skills].sort((a, b) => SUBJECT_ORDER.indexOf(a.subject) - SUBJECT_ORDER.indexOf(b.subject));
   app.innerHTML = `
     <h1>Dashboard</h1>
     <div class="grid">
       <div class="card">
         <h2>Take a simulated test</h2>
-        <p class="muted">Problems come from the unseen test pool (${pools.assessment ?? 0} left). AMC scoring: +6 correct, +1.5 blank, 0 wrong.</p>
+        <p class="muted">Problems come from the unseen test pool (${unseen}). AMC scoring: +6 correct, +1.5 blank, 0 wrong.</p>
+        <p><label>Problems from <select id="test-source">
+          <option value="amc">AMC 10/12 past problems</option>
+          <option value="mixed">Mixed</option>
+          <option value="math">MATH dataset</option>
+        </select></label> <span class="muted">The other source fills any slot that has no unseen problem left.</span></p>
         <button data-test="full">Full test · 25 problems · 75 min</button>
         <button class="secondary" data-test="quick">Quick test · 10 problems · 30 min</button>
       </div>
@@ -68,6 +95,7 @@ async function renderDashboard() {
         <p class="muted">Error log: ${d.errorLogDue} problem(s) due for review.</p>
       </div>
     </div>
+    ${renderMemory(d.memory)}
     <div class="card">
       <h2>Study plan</h2>
       ${d.plan ? renderPlan(d.plan) : `<p class="muted">No plan yet. Take a test, then click “Review with tutor & build my plan”.</p>`}
@@ -89,10 +117,37 @@ async function renderDashboard() {
 
   app.querySelectorAll("[data-test]").forEach((b) => (b.onclick = async () => {
     b.disabled = true;
-    const { id } = await api("/api/tests", { method: "POST", body: { kind: b.dataset.test } });
+    const source = document.getElementById("test-source").value;
+    const { id } = await api("/api/tests", { method: "POST", body: { kind: b.dataset.test, source } });
     location.hash = `#/test/${id}`;
   }));
   app.querySelectorAll("[data-action]").forEach((b) => (b.onclick = () => planAction(b)));
+  app.querySelectorAll("[data-forget]").forEach((b) => (b.onclick = async () => {
+    await api(`/api/memory/${b.dataset.forget}`, { method: "DELETE" });
+    renderDashboard();
+  }));
+  document.getElementById("memory-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("memory-text");
+    try {
+      await api("/api/memory", { method: "POST", body: { kind: document.getElementById("memory-kind").value, content: input.value } });
+      renderDashboard();
+    } catch (err) { alert(err.message); }
+  };
+}
+
+/** Long-term memory: notes the tutor keeps across every conversation. */
+function renderMemory(memory) {
+  if (!memory) return "";
+  return `<div class="card">
+    <h2>What your tutor remembers</h2>
+    <p class="muted">Notes the tutor keeps across all conversations and reads at the start of each one. Delete anything that is wrong, or add something you want it to know.</p>
+    <ul class="memory">${memory.memories.length ? memory.memories.map((m) => `
+      <li><span class="pill">${esc(m.kind)}</span> ${esc(m.content)} <button class="secondary" data-forget="${m.id}" title="Forget this">×</button></li>`).join("") : `<li class="muted">Nothing yet.</li>`}</ul>
+    <form id="memory-form"><select id="memory-kind">${Object.entries(memory.kinds).map(([k, v]) => `<option value="${k}" ${k === "note" ? "selected" : ""}>${k}</option>`).join("")}</select>
+      <input id="memory-text" maxlength="300" placeholder="e.g. I haven't learned logarithms yet" required>
+      <button>Remember this</button></form>
+  </div>`;
 }
 
 function renderPlan(plan) {
@@ -149,12 +204,13 @@ async function renderTest(id) {
   const saved = JSON.parse(localStorage.getItem(key) ?? "{}");
   const deadline = new Date(t.created_at.replace(" ", "T") + "Z").getTime() + t.duration_min * 60_000;
   app.innerHTML = `
-    <div class="timer"><span><b>Test #${t.id}</b> · ${t.items.length} problems · type your answer (number, fraction like 3/4 or \\frac{3}{4}, sqrt(2), etc.)</span>
+    <div class="timer"><span><b>Test #${t.id}</b> · ${t.items.length} problems · pick a choice where options are given, otherwise type your answer (number, fraction like 3/4 or \\frac{3}{4}, sqrt(2), etc.)</span>
       <span class="clock" id="clock"></span><button id="submit">Submit test</button></div>
     <div class="card">${t.items.map((it) => `
       <div class="problem"><div class="head"><span class="num">${it.position}.</span></div>
         <div>${rich(it.problem)}</div>
-        <p><input data-pid="${it.problem_id}" placeholder="Your answer (leave blank to skip)" value="${esc(saved[it.problem_id]?.answer ?? "")}"></p>
+        ${isChoice(it) ? choiceInputs(it, saved[it.problem_id]?.answer)
+          : `<p><input data-pid="${it.problem_id}" placeholder="Your answer (leave blank to skip)" value="${esc(saved[it.problem_id]?.answer ?? "")}"></p>`}
       </div>`).join("")}</div>`;
   const state = saved;
   let focusStart = null, focusPid = null;
@@ -170,6 +226,7 @@ async function renderTest(id) {
     inp.onfocus = () => { flushFocus(); focusPid = inp.dataset.pid; focusStart = Date.now(); };
     inp.onblur = () => { flushFocus(); persist(); };
     inp.oninput = () => { (state[inp.dataset.pid] ??= { answer: "", timeSec: 0 }).answer = inp.value; persist(); };
+    inp.onchange = () => { (state[inp.dataset.pid] ??= { answer: "", timeSec: 0 }).answer = inp.value; persist(); };
   });
   const submit = async () => {
     clearInterval(timerHandle);
@@ -207,8 +264,7 @@ function renderTestResults(t) {
     <div class="card">${t.items.map((it) => `
       <div class="problem"><div class="head"><span class="num">${it.position}.</span>${statusPill(it.correct)}<span class="pill">${esc(it.subject)}</span><span class="pill">Level ${it.level}</span><span class="muted">${it.time_sec ?? 0}s</span></div>
         <div>${rich(it.problem)}</div>
-        <p class="muted">Your answer: <b>${esc(it.given ?? "—")}</b> · Correct answer: ${rich(`$${it.answer}$`).replace(/^<p>|<\/p>\n?$/g, "")}</p>
-        <details><summary>Solution</summary><div class="solution">${rich(it.solution)}</div></details>
+        ${answerBlock(it)}
       </div>`).join("")}</div>`;
   document.getElementById("review").onclick = (e) => { e.target.disabled = true; startChat("review", t.id); };
 }
@@ -224,9 +280,8 @@ async function renderHomework(id) {
       <div class="problem"><div class="head"><span class="num">${it.position}.</span><span class="pill">Level ${it.level}</span>${done ? statusPill(it.correct) : ""}</div>
         <div>${rich(it.problem)}</div>
         ${done
-          ? `<p class="muted">Your answer: <b>${esc(it.given ?? "—")}</b> · Correct answer: ${rich(`$${it.answer}$`).replace(/^<p>|<\/p>\n?$/g, "")}</p>
-             <details><summary>Solution</summary><div class="solution">${rich(it.solution)}</div></details>`
-          : `<p><input data-pid="${it.problem_id}" placeholder="Your answer"></p>`}
+          ? answerBlock(it)
+          : isChoice(it) ? choiceInputs(it) : `<p><input data-pid="${it.problem_id}" placeholder="Your answer"></p>`}
       </div>`).join("")}</div>
     <p>${done ? `<button id="review">Review with tutor</button>` : `<button id="submit">Submit homework</button>`} <a class="btn secondary" href="#/">Dashboard</a></p>`;
   if (done) {
@@ -235,7 +290,7 @@ async function renderHomework(id) {
     document.getElementById("submit").onclick = async (e) => {
       e.target.disabled = true;
       const answers = {};
-      app.querySelectorAll("input[data-pid]").forEach((i) => (answers[i.dataset.pid] = { answer: i.value }));
+      app.querySelectorAll("input[data-pid]").forEach((i) => { if (i.type !== "radio" || i.checked) answers[i.dataset.pid] = { answer: i.value }; });
       await api(`/api/homework/${id}/submit`, { method: "POST", body: { answers } });
       renderHomework(id);
     };
@@ -252,14 +307,24 @@ async function renderChat(id) {
       <button id="send">Send</button></div>
     <p><a href="#/">← Dashboard</a></p>`;
   const log = document.getElementById("log");
-  const add = (role, text) => {
+  let lastTool = null; // the most recent tool line, so repeated calls fold into one "×N" entry
+  const add = (role, text, args) => {
+    if (role === "tool" && lastTool && lastTool.name === text && lastTool.args === args) {
+      lastTool.count++;
+      lastTool.div.querySelector(".count").textContent = `×${lastTool.count}`;
+      return lastTool.div;
+    }
     const div = document.createElement("div");
     div.className = `msg ${role}`;
-    div.innerHTML = role === "tool" ? `🔧 ${esc(text)}` : role === "user" ? esc(text).replace(/\n/g, "<br>") : rich(text);
+    div.innerHTML = role === "tool"
+      ? `🔧 ${esc(text)}${args ? ` <span class="args">${esc(args.length > 90 ? args.slice(0, 90) + "…" : args)}</span>` : ""} <span class="count"></span>`
+      : role === "user" ? esc(text).replace(/\n/g, "<br>") : rich(text);
     log.appendChild(div);
+    if (role === "tool") lastTool = { name: text, args, count: 1, div };
+    else lastTool = null;
     return div;
   };
-  chat.messages.forEach((m) => add(m.role, m.content));
+  chat.messages.forEach((m) => add(m.role, m.content, m.args ?? undefined));
   const input = document.getElementById("input");
   const btn = document.getElementById("send");
 
@@ -293,7 +358,7 @@ async function renderChat(id) {
             draw();
             bubble = null;
           } else if (ev.type === "tool") {
-            add("tool", ev.name);
+            add("tool", ev.name, ev.args ?? undefined);
           } else if (ev.type === "error") {
             add("assistant", `**Error:** ${ev.message}`).classList.add("error");
           }

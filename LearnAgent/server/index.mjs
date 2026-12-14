@@ -4,8 +4,9 @@ import { fileURLToPath } from "node:url";
 import { openDb, SUBJECTS } from "./db.mjs";
 import {
   createAssessment, getAssessment, submitAssessment, subjectBreakdown,
-  getHomework, submitHomework, dashboard, getActivePlan, createHomework,
+  getHomework, submitHomework, dashboard, getActivePlan, createHomework, TEST_SOURCES,
 } from "./learning.mjs";
+import { MEMORY_KINDS, listMemories, saveMemory, forgetMemory } from "./memory.mjs";
 import { Tutor } from "./tutor.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -37,7 +38,7 @@ const id = (req) => Number(req.params.id);
 
 app.get("/api/dashboard", wrap(() => dashboard(db)));
 
-app.post("/api/tests", wrap((req) => ({ id: createAssessment(db, req.body?.kind ?? "full") })));
+app.post("/api/tests", wrap((req) => ({ id: createAssessment(db, req.body?.kind ?? "full", { source: req.body?.source ?? "amc" }) })));
 app.get("/api/tests/:id", wrap((req, res) => {
   const a = getAssessment(db, id(req), { includeSolutions: true });
   if (!a) return res.status(404).json({ error: "Not found" });
@@ -47,6 +48,11 @@ app.post("/api/tests/:id/submit", wrap((req) => {
   const a = submitAssessment(db, id(req), req.body?.answers ?? {});
   return { ...a, by_subject: subjectBreakdown(a) };
 }));
+
+// Long-term memory: written by the tutor during chats, or by the learner here.
+app.get("/api/memory", wrap(() => ({ kinds: MEMORY_KINDS, memories: listMemories(db) })));
+app.post("/api/memory", wrap((req) => saveMemory(db, { kind: req.body?.kind ?? "note", content: req.body?.content, origin: "learner" })));
+app.delete("/api/memory/:id", wrap((req) => forgetMemory(db, id(req))));
 
 app.get("/api/plan", wrap(() => getActivePlan(db)));
 app.post("/api/plan/items/:id/done", wrap((req) => {

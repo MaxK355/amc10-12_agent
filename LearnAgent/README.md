@@ -6,6 +6,7 @@ A personal AMC 10 tutor built on the GitHub Copilot SDK. It uses the SDK's agent
 ```bash
 npm install          # once
 npm run ingest       # once: downloads the MATH dataset and builds data/learn.db
+npm run ingest:amc   # once: adds the past AMC 10/12 problems from data/raw/amc/ to the bank
 npm start            # http://localhost:3000
 ```
 The tutor needs a model backend. Either:
@@ -15,10 +16,48 @@ The tutor needs a model backend. Either:
 ## Flow
 Dashboard → **Take test** (quick 10 / full 25) → **Review with tutor**, which diagnoses your mistakes and saves a 4-week plan → open a plan item to start a **lesson chat**, where you can ask questions and get homework; **review** items open a tutor chat that has you re-solve past mistakes from your error log, then gives fresh problems. Reopening a lesson or review continues the same chat. → **Homework** → review → retest.
 
+## Problem bank
+Two sources share one SQLite bank:
+
+| Source | Problems | Notes |
+| --- | --- | --- |
+| AMC 10/12 past papers (2000–2025) | 2,510 | Multiple choice (A–E) with an answer key. No worked solutions: the tutor solves them itself, and results pages link to AoPS. |
+| MATH dataset (Hendrycks et al.) | 9,906 | Free response, with worked solutions. |
+
+Tests, homework and lesson examples use AMC problems first and fall back to the MATH dataset when no unseen AMC
+problem fits. On the dashboard you can choose another source for a test. Half of the AMC problems that can be
+served are reserved for tests and half for homework and lessons.
+
+`npm run ingest:amc` reads `data/raw/amc/all_problems.jsonl` and `data/raw/amc/amc10_atlas.json`, produced by the
+`amc-scraper` project. Running it again is safe: it only replaces the AMC rows and never touches progress.
+
+Things to know about the AMC data:
+- **Subjects are guessed.** The dataset has no topic labels, so `ingest/classify-subject.mjs` assigns one of the
+  five subjects by keyword. From spot-checking samples, about one label in five looks wrong, mostly on problems
+  that mix topics, which blurs the per-subject mastery estimates. Edit the rules there to correct a pattern.
+- **Difficulty is estimated from the problem number** (1–5 → level 1, …, 21–25 → level 5; AMC 12 is shifted
+  because its problems run harder).
+- **296 of the 2,510 problems need a figure** that the dataset does not include. They are stored but never
+  served, so 2,214 are usable. Another 14 were skipped for having no usable choices or corrupted text.
+
+## Memory
+The tutor keeps a long-term memory that every conversation can read:
+- **What the tutor saves.** During a chat it can call `save_memory` with a preference, a weakness, a strength or a
+  note (goals, background, constraints), and `forget_memory` when a weakness is resolved. Near-duplicate notes are
+  merged, and the memory holds at most 40 entries.
+- **What you save.** The dashboard card **What your tutor remembers** lists every entry. Add one there (for
+  example "I haven't learned logarithms yet") or delete anything that is wrong.
+- **How it is used.** Each new tutor session gets the memory, plus a short digest of the five most recent
+  conversations, in its system prompt. `get_learner_summary` returns the same memory during a chat.
+
+`check_answer` only grades an answer the learner has submitted; the tutor is told to do its own arithmetic. Tool
+calls are also capped per message in case a model loops: `check_answer` refuses after 20 calls, and a turn is
+aborted after 40 tool calls or 8 identical ones.
+
 ## Dev
-- `npm test` runs the unit tests (grading, test assembly, plan, homework)
-- `npm run reset` wipes your progress (tests, plans, homework, chats) but keeps the problem bank, after saving a backup in `data/`
+- `npm test` runs the unit tests (grading, test assembly, plan, homework, AMC import, memory, tool limits)
+- `npm run reset` wipes your progress (tests, plans, homework, chats, memory) but keeps the problem bank, after saving a backup in `data/`
 - `node scripts/e2e.mjs http://localhost:3000` runs a full flow against a running server (uses the real LLM, takes about 3 min, and writes to the DB; set `LEARN_DB` to a copy if you want)
 
 ## POC limitations
-MATH-dataset problems only (no A–E choices, `[asy]` diagrams not rendered); JS answer checker instead of SymPy; native tools only (no MCP servers yet); vanilla JS UI.
+No way to sit a whole past paper as one test; AMC problems have no stored solutions; problems that need a figure are never served; JS answer checker instead of SymPy; native tools only (no MCP servers yet); vanilla JS UI.

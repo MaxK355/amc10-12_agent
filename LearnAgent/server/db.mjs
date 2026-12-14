@@ -20,9 +20,12 @@ CREATE TABLE IF NOT EXISTS problems (
   answer TEXT NOT NULL,
   answer_kind TEXT NOT NULL,          -- numeric | expression
   has_diagram INTEGER NOT NULL DEFAULT 0,
-  pool TEXT NOT NULL                  -- assessment | practice
+  pool TEXT NOT NULL,                 -- assessment | practice
+  choices TEXT,                       -- JSON {A..E} for multiple-choice problems, NULL for free response
+  url TEXT                            -- source page (AoPS wiki for AMC problems)
 );
 CREATE INDEX IF NOT EXISTS idx_problems_pool ON problems(pool, subject, level);
+CREATE INDEX IF NOT EXISTS idx_problems_source ON problems(pool, source);
 
 CREATE TABLE IF NOT EXISTS assessments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -124,15 +127,41 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   chat_id INTEGER NOT NULL,
   role TEXT NOT NULL,                 -- user | assistant | tool
   content TEXT NOT NULL,
+  args TEXT,                          -- tool arguments (JSON), for role = tool
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS memories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,                 -- preference | weakness | strength | note
+  content TEXT NOT NULL,
+  origin TEXT NOT NULL,               -- tutor | learner
+  chat_id INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;
+
+// Columns added after the first release, for databases created before them.
+const MIGRATIONS = [
+  ["problems", "choices", "TEXT"],
+  ["problems", "url", "TEXT"],
+  ["chat_messages", "args", "TEXT"],
+];
+
+function migrate(db) {
+  for (const [table, column, type] of MIGRATIONS) {
+    const has = db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column);
+    if (!has) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+}
 
 export function openDb(path = DB_PATH) {
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 

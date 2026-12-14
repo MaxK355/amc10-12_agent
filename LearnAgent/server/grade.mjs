@@ -107,3 +107,31 @@ export function isEquivalent(given, expected) {
 export function answerKind(answer) {
   return numericValue(answer) !== null ? "numeric" : "expression";
 }
+
+/** Letters accepted as correct for a multiple-choice problem (usually one; e.g. "D or E" -> ["D","E"]). */
+export function correctLetters(answer) {
+  return [...new Set(String(answer).toUpperCase().match(/\b[A-E]\b/g) ?? [])];
+}
+
+/** Normalizes a typed choice such as "c", "(C)" or "C." to "C", or null if it is not a bare letter. */
+export function choiceLetter(text) {
+  const m = String(text ?? "").trim().match(/^\(?([A-Ea-e])\)?[.)]?$/);
+  return m ? m[1].toUpperCase() : null;
+}
+
+/**
+ * Grades a learner's answer for a problem: 1 correct, 0 wrong, null blank.
+ * Multiple-choice problems accept the letter or the value of a correct choice.
+ */
+export function gradeAnswer(problem, given) {
+  const text = String(given ?? "").trim();
+  if (text === "") return null;
+  if (problem.choices) {
+    const choices = typeof problem.choices === "string" ? JSON.parse(problem.choices) : problem.choices;
+    const letters = correctLetters(problem.answer);
+    const letter = choiceLetter(text);
+    if (letter) return letters.includes(letter) ? 1 : 0;
+    return letters.some((l) => isEquivalent(text, choices[l] ?? "")) ? 1 : 0;
+  }
+  return isEquivalent(text, problem.answer) ? 1 : 0;
+}

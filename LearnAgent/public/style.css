@@ -40,3 +40,15 @@ details { margin-top: 8px; } summary { cursor: pointer; color: #0969da; font-siz
 .item .what { flex: 1; } .item.done .what { color: #8c959f; text-decoration: line-through; }
 .error { color: #cf222e; }
 .katex-display { overflow-x: auto; overflow-y: hidden; }
+.choices { display: grid; gap: 6px; margin: 8px 0; }
+.choice { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; max-width: 560px; }
+.choice:has(input:checked) { border-color: #0969da; background: #ddf4ff; }
+.choice input { width: auto; border: 0; padding: 0; margin: 0; }
+.choice .letter { font-weight: 700; color: #57606a; }
+.memory { list-style: none; margin: 0 0 10px; padding: 0; }
+.memory li { padding: 5px 0; border-bottom: 1px dashed #eaeef2; }
+.memory button { padding: 0 8px; margin-left: 6px; }
+#memory-form { display: flex; gap: 8px; flex-wrap: wrap; }
+#memory-form input { flex: 1; min-width: 240px; padding: 6px 8px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; }
+#memory-form select, #test-source { padding: 5px 6px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; }
+.msg.tool .args { color: #8c959f; }

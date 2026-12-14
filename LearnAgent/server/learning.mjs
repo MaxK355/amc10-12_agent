@@ -1,6 +1,16 @@
 // Deterministic learning services: test assembly, scoring, skills, plans, homework.
 import { SUBJECTS, tx } from "./db.mjs";
-import { isEquivalent } from "./grade.mjs";
+import { gradeAnswer } from "./grade.mjs";
+import { listMemories } from "./memory.mjs";
+
+// Tests, homework and lesson examples prefer AMC past problems and fall back to the MATH dataset.
+const SOURCES = { amc: "AMC", math: "MATH", mixed: null };
+export const TEST_SOURCES = SOURCES;
+const sourceFilter = (source) => {
+  const preferred = SOURCES[source ?? "amc"];
+  if (preferred === undefined) throw new Error(`Unknown problem source '${source}'. Use ${Object.keys(SOURCES).join(", ")}`);
+  return preferred ? [preferred, null] : [null];
+};
 
 // Positions -> MATH level range, mirroring AMC 10 difficulty progression.
 const FULL_BLUEPRINT = [
@@ -40,29 +50,49 @@ function markExposed(db, problemIds, context) {
   for (const id of problemIds) st.run(id, context);
 }
 
+const DIAGRAM_RE = /\[asy\][\s\S]*?\[\/asy\]|```\s*asy\b[\s\S]*?(?:```|$)|\[DIAGRAM\]/g;
+
 export function stripAsy(latex) {
-  return latex.replace(/\[asy\][\s\S]*?\[\/asy\]/g, "\n*(diagram omitted)*\n");
+  return latex.replace(DIAGRAM_RE, "\n*(diagram omitted)*\n");
+}
+
+/** Problem fields from a `problems` row that every learner-facing payload shares. */
+function present(r) {
+  return {
+    problem: stripAsy(r.problem_latex),
+    ...(r.choices ? { choices: JSON.parse(r.choices) } : {}),
+    ...(r.url ? { url: r.url } : {}),
+  };
 }
 
 /** Creates a new simulated test from unseen assessment-pool problems. */
-export function createAssessment(db, kind = "full") {
+export function createAssessment(db, kind = "full", { source = "amc" } = {}) {
   const cfg = TEST_KINDS[kind];
   if (!cfg) throw new Error(`Unknown test kind: ${kind}`);
+  const sources = sourceFilter(source);
   const subjects = subjectSequence(cfg.blueprint.length);
-  const pick = db.prepare(`SELECT id FROM problems
-    WHERE pool = 'assessment' AND subject = ? AND level BETWEEN ? AND ?
-      AND id NOT IN (SELECT problem_id FROM exposures)
+  const unseen = "id NOT IN (SELECT problem_id FROM exposures)";
+  const pickIn = (src) => db.prepare(`SELECT id FROM problems
+    WHERE pool = 'assessment' AND subject = ? AND level BETWEEN ? AND ? AND ${unseen} ${src ? "AND source = ?" : ""}
     ORDER BY random() LIMIT 1`);
-  const anySubject = db.prepare(`SELECT id FROM problems
-    WHERE pool = 'assessment' AND level BETWEEN ? AND ?
-      AND id NOT IN (SELECT problem_id FROM exposures)
+  const anySubjectIn = (src) => db.prepare(`SELECT id FROM problems
+    WHERE pool = 'assessment' AND level BETWEEN ? AND ? AND ${unseen} ${src ? "AND source = ?" : ""}
     ORDER BY random() LIMIT 1`);
+  // Preferred source first, then the rest of the pool, so a slot is never left empty for lack of one dataset.
+  const pickOne = (subject, lo, hi) => {
+    for (const src of sources) {
+      const row = (src ? pickIn(src).get(subject, lo, hi, src) : pickIn(src).get(subject, lo, hi))
+        ?? (src ? anySubjectIn(src).get(lo, hi, src) : anySubjectIn(src).get(lo, hi));
+      if (row) return row;
+    }
+    return null;
+  };
   return tx(db, () => {
     const { lastInsertRowid } = db.prepare("INSERT INTO assessments (kind, duration_min) VALUES (?, ?)").run(kind, cfg.minutes);
     const id = Number(lastInsertRowid);
     const chosen = [];
     cfg.blueprint.forEach(([lo, hi], i) => {
-      const row = pick.get(subjects[i], lo, hi) ?? anySubject.get(lo, hi);
+      const row = pickOne(subjects[i], lo, hi);
       if (!row) throw new Error("Assessment pool exhausted for this difficulty");
       chosen.push(row.id);
       markExposed(db, [row.id], "test");
@@ -76,7 +106,7 @@ export function getAssessment(db, id, { includeSolutions = false } = {}) {
   const a = db.prepare("SELECT * FROM assessments WHERE id = ?").get(id);
   if (!a) return null;
   const submitted = !!a.submitted_at;
-  const items = db.prepare(`SELECT ai.position, p.id, p.subject, p.level, p.problem_latex, p.solution_latex, p.answer,
+  const items = db.prepare(`SELECT ai.position, p.id, p.subject, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url,
       at.answer AS given, at.correct, at.time_sec, at.id AS attempt_id
     FROM assessment_items ai JOIN problems p ON p.id = ai.problem_id
     LEFT JOIN attempts at ON at.context = 'test' AND at.context_id = ai.assessment_id AND at.problem_id = p.id
@@ -89,7 +119,7 @@ export function getAssessment(db, id, { includeSolutions = false } = {}) {
       problem_id: r.id,
       subject: r.subject,
       level: r.level,
-      problem: stripAsy(r.problem_latex),
+      ...present(r),
       ...(submitted ? { given: r.given, correct: r.correct, time_sec: r.time_sec, attempt_id: r.attempt_id } : {}),
       ...(reveal ? { answer: r.answer, solution: stripAsy(r.solution_latex) } : {}),
     })),
@@ -101,7 +131,7 @@ export function submitAssessment(db, id, answers) {
   const a = db.prepare("SELECT * FROM assessments WHERE id = ?").get(id);
   if (!a) throw new Error("Not found");
   if (a.submitted_at) return getAssessment(db, id, { includeSolutions: true });
-  const items = db.prepare(`SELECT p.id, p.answer, p.subject FROM assessment_items ai
+  const items = db.prepare(`SELECT p.id, p.answer, p.choices, p.subject FROM assessment_items ai
     JOIN problems p ON p.id = ai.problem_id WHERE ai.assessment_id = ?`).all(id);
   tx(db, () => {
     let score = 0;
@@ -109,7 +139,7 @@ export function submitAssessment(db, id, answers) {
     for (const it of items) {
       const given = (answers?.[it.id]?.answer ?? "").trim();
       const time = Math.round(answers?.[it.id]?.timeSec ?? 0);
-      const correct = given === "" ? null : isEquivalent(given, it.answer) ? 1 : 0;
+      const correct = gradeAnswer(it, given);
       score += correct === 1 ? 6 : correct === null ? 1.5 : 0;
       ins.run(it.id, id, given || null, correct, time);
       if (correct !== 1) logError(db, it.id);
@@ -127,7 +157,7 @@ function logError(db, problemId, cause = null) {
 /** Unresolved past mistakes (optionally for one subject), soonest-due first, with the learner's answer and diagnosis. */
 export function getErrorLog(db, { subject = null, limit = 10 } = {}) {
   return db.prepare(`SELECT e.problem_id, e.cause, e.next_review_at, e.review_count,
-      p.subject, p.level, p.problem_latex AS problem, p.answer, p.solution_latex AS solution,
+      p.subject, p.level, p.problem_latex AS problem, p.answer, p.choices, p.url, p.solution_latex AS solution,
       (SELECT answer FROM attempts a WHERE a.problem_id = e.problem_id ORDER BY a.id DESC LIMIT 1) AS learner_answer,
       (SELECT note FROM diagnoses d WHERE d.problem_id = e.problem_id ORDER BY d.id DESC LIMIT 1) AS diagnosis_note
     FROM error_log e JOIN problems p ON p.id = e.problem_id
@@ -215,12 +245,19 @@ export function getActivePlan(db) {
   return plan;
 }
 
-/** Unseen practice problems for examples or homework. */
-export function findPracticeProblems(db, { subject, level_min = 1, level_max = 5, count = 3, exclude = [] }) {
-  const rows = db.prepare(`SELECT id, subject, level, problem_latex, solution_latex, answer FROM problems
-    WHERE pool = 'practice' AND subject = ? AND level BETWEEN ? AND ? AND has_diagram = 0
-      AND id NOT IN (SELECT problem_id FROM exposures)
-    ORDER BY random() LIMIT ?`).all(subject, level_min, level_max, count + exclude.length);
+/** Unseen practice problems for examples or homework, preferring the chosen source. */
+export function findPracticeProblems(db, { subject, level_min = 1, level_max = 5, count = 3, exclude = [], source = "amc" }) {
+  const rows = [];
+  for (const src of sourceFilter(source)) {
+    const need = count + exclude.length - rows.length;
+    if (need <= 0) break;
+    const q = `SELECT id, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
+      WHERE pool = 'practice' AND subject = ? AND level BETWEEN ? AND ? AND has_diagram = 0
+        AND id NOT IN (SELECT problem_id FROM exposures) ${src ? "AND source = ?" : ""}
+        ${rows.length ? `AND id NOT IN (${rows.map(() => "?").join(",")})` : ""}
+      ORDER BY random() LIMIT ?`;
+    rows.push(...db.prepare(q).all(subject, level_min, level_max, ...(src ? [src] : []), ...rows.map((r) => r.id), need));
+  }
   return rows.filter((r) => !exclude.includes(r.id)).slice(0, count);
 }
 
@@ -228,10 +265,10 @@ export function useAsExample(db, problemId) {
   markExposed(db, [problemId], "lesson");
 }
 
-export function createHomework(db, { subject, topic, level_min = 2, level_max = 4, count = 5, plan_item_id = null }) {
+export function createHomework(db, { subject, topic, level_min = 2, level_max = 4, count = 5, plan_item_id = null, source = "amc" }) {
   if (!SUBJECTS.includes(subject)) throw new Error(`subject must be one of ${SUBJECTS.join(", ")}`);
   count = Math.min(10, Math.max(1, count));
-  const problems = findPracticeProblems(db, { subject, level_min, level_max, count });
+  const problems = findPracticeProblems(db, { subject, level_min, level_max, count, source });
   if (!problems.length) throw new Error("No unseen practice problems match");
   problems.sort((a, b) => a.level - b.level);
   return tx(db, () => {
@@ -248,7 +285,7 @@ export function getHomework(db, id, { includeSolutions = false } = {}) {
   if (!h) return null;
   const submitted = !!h.submitted_at;
   const reveal = submitted && includeSolutions;
-  const items = db.prepare(`SELECT hi.position, p.id, p.level, p.problem_latex, p.solution_latex, p.answer, at.answer AS given, at.correct
+  const items = db.prepare(`SELECT hi.position, p.id, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url, at.answer AS given, at.correct
     FROM homework_items hi JOIN problems p ON p.id = hi.problem_id
     LEFT JOIN attempts at ON at.context = 'homework' AND at.context_id = hi.homework_id AND at.problem_id = p.id
     WHERE hi.homework_id = ? ORDER BY hi.position`).all(id);
@@ -258,7 +295,7 @@ export function getHomework(db, id, { includeSolutions = false } = {}) {
       position: r.position,
       problem_id: r.id,
       level: r.level,
-      problem: stripAsy(r.problem_latex),
+      ...present(r),
       ...(submitted ? { given: r.given, correct: r.correct } : {}),
       ...(reveal ? { answer: r.answer, solution: stripAsy(r.solution_latex) } : {}),
     })),
@@ -269,12 +306,12 @@ export function submitHomework(db, id, answers) {
   const h = db.prepare("SELECT * FROM homework WHERE id = ?").get(id);
   if (!h) throw new Error("Not found");
   if (h.submitted_at) return getHomework(db, id, { includeSolutions: true });
-  const items = db.prepare(`SELECT p.id, p.answer FROM homework_items hi JOIN problems p ON p.id = hi.problem_id WHERE hi.homework_id = ?`).all(id);
+  const items = db.prepare(`SELECT p.id, p.answer, p.choices FROM homework_items hi JOIN problems p ON p.id = hi.problem_id WHERE hi.homework_id = ?`).all(id);
   tx(db, () => {
     let correctCount = 0;
     for (const it of items) {
       const given = (answers?.[it.id]?.answer ?? "").trim();
-      const correct = given === "" ? null : isEquivalent(given, it.answer) ? 1 : 0;
+      const correct = gradeAnswer(it, given);
       if (correct === 1) correctCount++;
       else logError(db, it.id);
       db.prepare("INSERT INTO attempts (problem_id, context, context_id, answer, correct, time_sec) VALUES (?, 'homework', ?, ?, ?, ?)")
@@ -289,11 +326,12 @@ export function submitHomework(db, id, answers) {
 export function dashboard(db) {
   return {
     skills: skillEstimates(db),
+    memory: listMemories(db),
     assessments: db.prepare("SELECT id, kind, created_at, submitted_at, score FROM assessments ORDER BY id DESC LIMIT 10").all(),
     plan: getActivePlan(db),
     homework: db.prepare("SELECT id, subject, topic, created_at, submitted_at, score FROM homework ORDER BY id DESC LIMIT 10").all(),
     errorLogDue: db.prepare("SELECT COUNT(*) n FROM error_log WHERE resolved = 0 AND next_review_at <= date('now')").get().n,
     chats: db.prepare("SELECT id, mode, title, created_at FROM chats ORDER BY id DESC LIMIT 10").all(),
-    pools: db.prepare("SELECT pool, COUNT(*) n FROM problems WHERE id NOT IN (SELECT problem_id FROM exposures) GROUP BY pool").all(),
+    pools: db.prepare("SELECT pool, source, COUNT(*) n FROM problems WHERE has_diagram = 0 AND id NOT IN (SELECT problem_id FROM exposures) GROUP BY pool, source").all(),
   };
 }
