@@ -64,8 +64,9 @@ app.post("/api/plan/items/:id/homework", wrap((req) => {
   if (!item) throw new Error("Plan item not found");
   const existing = db.prepare("SELECT id FROM homework WHERE plan_item_id = ? ORDER BY id DESC LIMIT 1").get(item.id);
   if (existing) return { id: existing.id };
-  const subject = SUBJECTS.includes(item.subject) ? item.subject : SUBJECTS[Math.floor(Math.random() * SUBJECTS.length)];
-  return { id: createHomework(db, { subject, topic: item.topic, count: 5, level_min: 2, level_max: 4, plan_item_id: item.id }) };
+  // Problems are chosen to match the plan item's topic; a "Mixed" item searches every subject.
+  const subject = SUBJECTS.includes(item.subject) ? item.subject : "Mixed";
+  return { id: createHomework(db, { subject, topic: [item.topic, item.description].filter(Boolean).join(" "), count: 5, level_min: 2, level_max: 4, plan_item_id: item.id }) };
 }));
 
 app.get("/api/homework/:id", wrap((req, res) => getHomework(db, id(req), { includeSolutions: true }) ?? res.status(404).json({ error: "Not found" })));

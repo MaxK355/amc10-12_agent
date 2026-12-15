@@ -15,13 +15,15 @@ import { MEMORY_KINDS, listMemories, saveMemory, forgetMemory, memoryBlock } fro
 export const CHECK_ANSWER_LIMIT = 20;
 export const MAX_TOOL_CALLS = 40;
 export const MAX_IDENTICAL_CALLS = 8;
+export const FIND_TOPIC_LIMIT = 6; // topic searches per message before the tool tells the model to stop
 
 const COMMON_RULES = `
 You are an encouraging, rigorous AMC 10 coach for a single learner.
 Formatting: write math in LaTeX using $...$ inline and $$...$$ for display. Keep replies focused and readable; use short paragraphs and lists.
 Integrity rules:
 - Scores, correctness and answer keys come only from tools. Never invent problem data, scores or answers.
-- Use problems from the problem bank (find_example_problems, homework, error log): their answers are verified.
+- Use problems from the problem bank (find_example_problems, find_topic_problems, error log): their answers are verified.
+  Practice and homework must be about the topic of the lesson or plan item; pick problems that test that topic.
   Write your own problem only when the bank cannot provide one, and only when you are certain of its answer without tools.
 - Do your own arithmetic and show the steps. check_answer grades an answer the learner has submitted: call it once per learner
   answer, and never to verify your own computations.
@@ -75,6 +77,12 @@ const subjectEnum = { type: "string", enum: SUBJECTS };
 export class TurnBudget {
   constructor() {
     this.checkAnswer = 0;
+    this.findTopic = 0;
+  }
+  /** Counts one find_topic_problems call; returns an error object for the model once the limit is passed. */
+  spendFindTopic() {
+    if (++this.findTopic <= FIND_TOPIC_LIMIT) return null;
+    return { error: `You have already searched ${FIND_TOPIC_LIMIT} times in this message. Stop searching: choose from the candidates you have and call assign_homework, or tell the learner that few problems on this topic are left.` };
   }
   /** Counts one check_answer call; returns an error object for the model once the limit is passed. */
   spendCheckAnswer() {
@@ -82,7 +90,16 @@ export class TurnBudget {
     return { error: `check_answer limit (${CHECK_ANSWER_LIMIT}) reached for this message. Do not call any tool again in this message: reply to the learner now.` };
   }
 }
-const NO_BUDGET = { spendCheckAnswer: () => null };
+const NO_BUDGET = { spendCheckAnswer: () => null, spendFindTopic: () => null };
+
+/** A problem as the tutor sees it: statement, choices, verified answer, and the solution when one is stored. */
+const showProblem = (p) => ({
+  id: p.id, subject: p.subject, source: p.source, level: p.level, problem: stripAsy(p.problem_latex),
+  ...(p.choices ? { choices: JSON.parse(p.choices) } : {}),
+  answer: p.answer, ...(p.solution_latex ? { solution: stripAsy(p.solution_latex) } : {}), ...(p.url ? { url: p.url } : {}),
+  ...(p.relevance ? { relevance: p.relevance } : {}),
+});
+const anySubject = { type: "string", enum: ["Mixed", ...SUBJECTS], description: "Subject to search; Mixed searches every subject" };
 
 /** `ctx` carries the chat id and the per-message budget when the tools belong to a live chat. */
 export function sharedTools(db, ctx = {}) {
@@ -155,9 +172,10 @@ export function sharedTools(db, ctx = {}) {
       handler: (args) => json(recordDiagnosis(db, args)),
     }),
     find_example_problems: defineTool("find_example_problems", {
-      description: "Get unseen practice problems for worked examples or guided practice. Every answer is verified. source=amc (default) returns past AMC problems: they have choices and an answer key (a letter) but no stored solution, so solve them yourself. source=math returns MATH-dataset problems that include a worked solution. Returned problems are marked as seen.",
+      description: "Get unseen practice problems for worked examples or guided practice, the most relevant to `topic` first. Every answer is verified. source=amc (default) returns past AMC problems: they have choices and an answer key (a letter) but no stored solution, so solve them yourself. source=math returns MATH-dataset problems that include a worked solution. Returned problems are marked as seen.",
       parameters: obj({
-        subject: subjectEnum,
+        subject: anySubject,
+        topic: { type: "string", description: "The topic the problems should be about" },
         level_min: { type: "integer", minimum: 1, maximum: 5 },
         level_max: { type: "integer", minimum: 1, maximum: 5 },
         count: { type: "integer", minimum: 1, maximum: 5 },
@@ -165,13 +183,26 @@ export function sharedTools(db, ctx = {}) {
       }, ["subject"]),
       skipPermission: true,
       handler: (args) => {
-        const probs = findPracticeProblems(db, { subject: args.subject, level_min: args.level_min ?? 1, level_max: args.level_max ?? 5, count: args.count ?? 3, source: args.source ?? "amc" });
+        const probs = findPracticeProblems(db, { subject: args.subject === "Mixed" ? null : args.subject, topic: args.topic ?? null, level_min: args.level_min ?? 1, level_max: args.level_max ?? 5, count: args.count ?? 3, source: args.source ?? "amc" });
         probs.forEach((p) => useAsExample(db, p.id));
-        return json(probs.map((p) => ({
-          id: p.id, level: p.level, problem: stripAsy(p.problem_latex),
-          ...(p.choices ? { choices: JSON.parse(p.choices) } : {}),
-          answer: p.answer, ...(p.solution_latex ? { solution: stripAsy(p.solution_latex) } : {}), ...(p.url ? { url: p.url } : {}),
-        })));
+        return json(probs.map(showProblem));
+      },
+    }),
+    find_topic_problems: defineTool("find_topic_problems", {
+      description: "Find unseen practice problems for a homework set on a topic. Returns candidates (problem, choices, answer and solution when stored). They are ordered by a keyword match with the topic, which is only a first pass: a low relevance does not mean off-topic. Read them, keep the ones that genuinely test the topic, and pass those ids to assign_homework. Call again for different candidates. Nothing counts as used until it is assigned.",
+      parameters: obj({
+        subject: anySubject,
+        topic: { type: "string" },
+        level_min: { type: "integer", minimum: 1, maximum: 5 },
+        level_max: { type: "integer", minimum: 1, maximum: 5 },
+        count: { type: "integer", minimum: 3, maximum: 20, description: "How many candidates to read (default 12)" },
+      }, ["subject", "topic"]),
+      skipPermission: true,
+      handler: (args) => {
+        const limit = budget.spendFindTopic();
+        if (limit) return json(limit);
+        const probs = findPracticeProblems(db, { subject: args.subject === "Mixed" ? null : args.subject, topic: args.topic, level_min: args.level_min ?? 1, level_max: args.level_max ?? 5, count: args.count ?? 12 });
+        return json({ candidates: probs.map(showProblem) });
       },
     }),
   };
@@ -245,25 +276,29 @@ function lessonMode(db, planItemId, ctx) {
 Current activity: LESSON. Plan item #${item.id}: type=${item.type}, subject=${item.subject ?? "Mixed"}, topic="${item.topic}". ${item.description ?? ""}
 Workflow (interactive; one step per message, wait for the learner):
 1. Check get_learner_summary, then explain the core concept(s) of the topic concisely with key formulas and when to use them.
-2. Worked example: call find_example_problems and choose one; present the problem, then walk through the solution step by step, explaining WHY each step works. Base it on the stored solution.
+2. Worked example: call find_example_problems with the lesson topic and choose one that is about the topic; present the problem, then walk through the solution step by step, explaining WHY each step works. Base it on the stored solution.
 3. Invite questions and answer them. Offer another example if helpful.
-4. Guided practice: give one more problem from find_example_problems WITHOUT the answer. Let the learner try. Give progressive hints only when asked (nudge -> approach -> key step). Check their answer with check_answer (one call).
-5. When the learner is ready, call assign_homework (5 problems, levels increasing) and tell them to open the homework from the Dashboard.`,
+4. Guided practice: give one more problem from find_example_problems (with the lesson topic) WITHOUT the answer. Let the learner try. Give progressive hints only when asked (nudge -> approach -> key step). Check their answer with check_answer (one call).
+5. When the learner is ready, build the homework: call find_topic_problems with this lesson's topic (count 12), read the candidates and
+   keep the 5 that genuinely test the topic, in increasing difficulty. The search covers the whole problem bank, so repeating the same search returns the same problems: search at most 3 times, with different wording only if the first candidates do not fit, and if fewer than 5 fit, assign those that do and say so. Then call assign_homework with their problem_ids.
+   If the learner asks for a narrower topic within the lesson, search for that narrower topic instead and use it as the homework topic.
+   The homework must be about the lesson topic: never assign a problem that is unrelated to it.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.find_topic_problems, t.save_memory, t.forget_memory,
       defineTool("assign_homework", {
-        description: "Create a homework set of unseen practice problems on this lesson's topic.",
+        description: "Create the homework set for this lesson. Pass problem_ids: the ids of problems from find_topic_problems that genuinely test the lesson topic (about 5, increasing difficulty, easiest first). Without problem_ids the server picks by keyword match, which can be off-topic.",
         parameters: obj({
-          subject: subjectEnum,
+          subject: anySubject,
           topic: { type: "string" },
+          problem_ids: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 10, description: "Ids chosen from find_topic_problems" },
           count: { type: "integer", minimum: 3, maximum: 10 },
           level_min: { type: "integer", minimum: 1, maximum: 5 },
           level_max: { type: "integer", minimum: 1, maximum: 5 },
           source: { type: "string", enum: ["amc", "math", "mixed"] },
-        }, ["subject", "topic"]),
+        }, ["topic"]),
         skipPermission: true,
         handler: (args) => {
-          const id = createHomework(db, { ...args, subject: args.subject ?? subject, plan_item_id: planItemId, source: args.source ?? "amc" });
+          const id = createHomework(db, { ...args, count: args.problem_ids ? undefined : args.count, subject: args.subject ?? subject ?? "Mixed", plan_item_id: planItemId, source: args.source ?? "amc" });
           db.prepare("UPDATE plan_items SET status = 'done' WHERE id = ? AND type = 'lesson'").run(planItemId);
           return json({ homework_id: id, message: "Homework created. The learner can open it from the Dashboard." });
         },
@@ -274,13 +309,14 @@ Workflow (interactive; one step per message, wait for the learner):
 
 function homeworkReviewMode(db, homeworkId, ctx) {
   const t = sharedTools(db, ctx);
+  const hw = db.prepare("SELECT topic FROM homework WHERE id = ?").get(homeworkId);
   return {
     title: `Homework #${homeworkId} review`,
     kickoff: "I submitted my homework. Can you go over it with me?",
     system: `${COMMON_RULES}
 Current activity: HOMEWORK REVIEW of homework #${homeworkId} (already submitted).
 Call get_homework_results. Celebrate what went well, explain each mistake clearly using the stored solution (solve it yourself when none is stored), record_diagnosis for each missed problem, and answer questions. Suggest what to focus on next.
-If you offer extra practice, give problems from find_example_problems rather than writing your own. Check each learner answer with check_answer (one call per answer).`,
+If you offer extra practice, give problems from find_example_problems (with topic set to "${hw?.topic ?? ""}") rather than writing your own. Check each learner answer with check_answer (one call per answer).`,
     tools: [
       t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory,
       defineTool("get_homework_results", {
@@ -309,7 +345,7 @@ Goal: revisit the learner's past mistakes, then confirm the skill with fresh pro
 2. For each picked mistake: show the problem and remind the learner what they answered (do NOT reveal the correct answer). Ask them to re-solve it.
    Check with check_answer (one call). Give progressive hints only if asked. Then walk through the key idea of the stored solution.
    Call record_error_review: solved=true only if they got it right without hints; otherwise false.
-3. Give 2 fresh problems from find_example_problems on the topic WITHOUT answers, one at a time; check each with check_answer (one call per answer).
+3. Give 2 fresh problems from find_example_problems (pass topic "${item.topic}") WITHOUT answers, one at a time; check each with check_answer (one call per answer).
 4. Summarize what is now solid and what still needs work, then call complete_review.`,
     tools: [
       t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory,
@@ -422,6 +458,7 @@ export class Tutor {
       // A fresh budget for this message. Tools built earlier for this chat count against the same object.
       const budget = this.budgets.get(chatId) ?? new TurnBudget();
       budget.checkAnswer = 0;
+      budget.findTopic = 0;
       this.budgets.set(chatId, budget);
       const session = await this.#session(chat);
       this.db.prepare("INSERT INTO chat_messages (chat_id, role, content) VALUES (?, 'user', ?)").run(chatId, text);
@@ -447,8 +484,9 @@ export class Tutor {
           if (++toolCallsTotal === MAX_TOOL_CALLS || toolCalls.get(key) === MAX_IDENTICAL_CALLS) {
             // The model is stuck in a tool loop: stop this turn instead of letting it run to the timeout.
             const repeats = toolCalls.get(key);
+            const what = toolCallsTotal === MAX_TOOL_CALLS ? `made ${MAX_TOOL_CALLS} tool calls` : `called ${name} ${repeats} times in a row`;
             session.abort().catch(() => {});
-            reject(new Error(`The tutor was stopped: it called ${name} ${repeats} times in a row without replying. Please try again.`));
+            reject(new Error(`The tutor was stopped: it ${what} without replying. Please try again.`));
           }
         }));
         unsubs.push(session.on("session.idle", () => resolve()));

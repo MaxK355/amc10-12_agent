@@ -245,34 +245,96 @@ export function getActivePlan(db) {
   return plan;
 }
 
-/** Unseen practice problems for examples or homework, preferring the chosen source. */
-export function findPracticeProblems(db, { subject, level_min = 1, level_max = 5, count = 3, exclude = [], source = "amc" }) {
+// --- Topic matching -------------------------------------------------------
+// Problems carry no topic labels, so relevance is scored by the rare words a problem shares with the topic.
+// Stems of words that carry no topic: ordinary glue words, plus words from tutoring titles ("error review", "timed set").
+const STOPWORDS = new Set("the a an of to in on for with from by at as is are be this that these those it its or and into using how what when vs versus some all any each more most less least than then error review revisit timed set problem practice audit log missed test testing drill lesson unit strategy speed minute pas two one every".split(" "));
+const stem = (w) => w.replace(/ies$/, "y").replace(/(sh|ch|x|z|ss)es$/, "$1").replace(/s$/, "");
+const words = (text) => String(text ?? "").toLowerCase().match(/[a-z]+/g) ?? [];
+
+/** Content words of a topic, stemmed. */
+export function topicKeywords(topic) {
+  return [...new Set(words(topic).map(stem).filter((w) => w.length >= 3 && !STOPWORDS.has(w)))];
+}
+
+/** Sorts problems by relevance to a topic: rare words shared with the topic count most. Ties keep their order. */
+export function rankByTopic(rows, topic, db) {
+  const keywords = topicKeywords(topic);
+  if (!keywords.length || !rows.length) return rows;
+  const tokens = rows.map((r) => (db ? problemTokens(db, r) : new Set(words(r.problem_latex).map(stem))));
+  const matched = keywords.map((k) => tokens.filter((t) => t.has(k)).length);
+  return rows
+    .map((r, i) => {
+      let score = 0;
+      keywords.forEach((k, j) => { if (tokens[i].has(k)) score += Math.log(1 + rows.length / (1 + matched[j])); });
+      return { r, score };
+    })
+    // Best matches first; among them, easier problems first in a fixed order. Unmatched problems keep their random order.
+    .sort((a, b) => b.score - a.score || (a.score > 0 ? a.r.level - b.r.level || a.r.id.localeCompare(b.r.id) : 0))
+    .map(({ r, score }) => ({ ...r, relevance: +score.toFixed(2) }));
+}
+
+// Stemmed words of each problem's statement, cached per database so a topic search can scan the whole bank.
+const TOKENS = new WeakMap();
+function problemTokens(db, r) {
+  let cache = TOKENS.get(db);
+  if (!cache) TOKENS.set(db, (cache = new Map()));
+  let t = cache.get(r.id);
+  if (!t) cache.set(r.id, (t = new Set(words(r.problem_latex).map(stem))));
+  return t;
+}
+
+/** Unseen practice problems for examples or homework. With a topic, the most relevant are returned. */
+export function findPracticeProblems(db, { subject, topic = null, level_min = 1, level_max = 5, count = 3, exclude = [], source = "amc" }) {
+  const byTopic = topicKeywords(topic).length > 0; // a topic with no content words cannot be matched
+  // With a topic every unseen problem in range is ranked, so the same topic always gives the same best matches.
+  const limit = byTopic ? -1 : count + exclude.length; // -1: no LIMIT
+  const sources = byTopic && source === "amc" ? [null] : sourceFilter(source); // relevance first; both banks compete
   const rows = [];
-  for (const src of sourceFilter(source)) {
-    const need = count + exclude.length - rows.length;
-    if (need <= 0) break;
-    const q = `SELECT id, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
-      WHERE pool = 'practice' AND subject = ? AND level BETWEEN ? AND ? AND has_diagram = 0
-        AND id NOT IN (SELECT problem_id FROM exposures) ${src ? "AND source = ?" : ""}
+  for (const src of sources) {
+    const need = limit - rows.length;
+    if (limit >= 0 && need <= 0) break;
+    const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
+      WHERE pool = 'practice' AND level BETWEEN ? AND ? AND has_diagram = 0
+        AND id NOT IN (SELECT problem_id FROM exposures) ${subject ? "AND subject = ?" : ""} ${src ? "AND source = ?" : ""}
         ${rows.length ? `AND id NOT IN (${rows.map(() => "?").join(",")})` : ""}
       ORDER BY random() LIMIT ?`;
-    rows.push(...db.prepare(q).all(subject, level_min, level_max, ...(src ? [src] : []), ...rows.map((r) => r.id), need));
+    rows.push(...db.prepare(q).all(level_min, level_max, ...(subject ? [subject] : []), ...(src ? [src] : []), ...rows.map((r) => r.id), need));
   }
-  return rows.filter((r) => !exclude.includes(r.id)).slice(0, count);
+  const candidates = rows.filter((r) => !exclude.includes(r.id));
+  return (byTopic ? rankByTopic(candidates, topic, db) : candidates).slice(0, count);
 }
 
 export function useAsExample(db, problemId) {
   markExposed(db, [problemId], "lesson");
 }
 
-export function createHomework(db, { subject, topic, level_min = 2, level_max = 4, count = 5, plan_item_id = null, source = "amc" }) {
-  if (!SUBJECTS.includes(subject)) throw new Error(`subject must be one of ${SUBJECTS.join(", ")}`);
+/** Problems chosen by id (by the tutor): each must be an unseen practice problem it was offered. */
+function pickProblems(db, ids, subject) {
+  const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
+    WHERE id = ? AND pool = 'practice' AND has_diagram = 0 AND id NOT IN (SELECT problem_id FROM exposures) ${subject ? "AND subject = ?" : ""}`;
+  return [...new Set(ids)].map((id) => {
+    const r = db.prepare(q).get(...(subject ? [id, subject] : [id]));
+    if (!r) throw new Error(`Problem '${id}' cannot be assigned: it must be an unseen practice problem${subject ? ` in ${subject}` : ""}. Choose from the problems you were offered.`);
+    return r;
+  });
+}
+
+/**
+ * Creates a homework set. `problem_ids` (chosen by the tutor) take priority; otherwise the most relevant unseen
+ * practice problems for the topic are used. `subject` may be "Mixed" or omitted to search every subject.
+ */
+export function createHomework(db, { subject = null, topic, level_min = 2, level_max = 4, count = 5, plan_item_id = null, source = "amc", problem_ids = null }) {
+  const mixed = !subject || subject === "Mixed";
+  if (!mixed && !SUBJECTS.includes(subject)) throw new Error(`subject must be one of ${SUBJECTS.join(", ")} or Mixed`);
   count = Math.min(10, Math.max(1, count));
-  const problems = findPracticeProblems(db, { subject, level_min, level_max, count, source });
+  const chosen = Array.isArray(problem_ids) && problem_ids.length;
+  const problems = chosen ? pickProblems(db, problem_ids, mixed ? null : subject)
+    : findPracticeProblems(db, { subject: mixed ? null : subject, topic, level_min, level_max, count, source });
   if (!problems.length) throw new Error("No unseen practice problems match");
-  problems.sort((a, b) => a.level - b.level);
+  if (!chosen) problems.sort((a, b) => a.level - b.level); // the tutor orders its own picks
   return tx(db, () => {
-    const { lastInsertRowid } = db.prepare("INSERT INTO homework (plan_item_id, subject, topic) VALUES (?, ?, ?)").run(plan_item_id, subject, topic);
+    const { lastInsertRowid } = db.prepare("INSERT INTO homework (plan_item_id, subject, topic) VALUES (?, ?, ?)").run(plan_item_id, mixed ? "Mixed" : subject, topic);
     const id = Number(lastInsertRowid);
     problems.forEach((p, i) => db.prepare("INSERT INTO homework_items (homework_id, position, problem_id) VALUES (?, ?, ?)").run(id, i + 1, p.id));
     markExposed(db, problems.map((p) => p.id), "homework");

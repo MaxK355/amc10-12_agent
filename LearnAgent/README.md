@@ -40,6 +40,17 @@ Things to know about the AMC data:
 - **296 of the 2,510 problems need a figure** that the dataset does not include. They are stored but never
   served, so 2,214 are usable. Another 14 were skipped for having no usable choices or corrupted text.
 
+## Homework and practice problems
+Practice and homework problems come from the problem bank and are chosen to match the topic of the plan item:
+- **In a lesson**, the tutor calls `find_topic_problems`, reads the candidates, keeps the ones that genuinely test the topic,
+  and passes their ids to `assign_homework`. Reading candidates does not use them up; only assigned problems do.
+  If you ask for a narrower topic inside the lesson, the tutor searches for that instead and uses it as the homework title.
+  A search ranks every unseen problem in the subject and difficulty range, about 100 ms per search.
+- **From the dashboard** ("Get problems" on a homework item), the server picks the unseen problems whose rare words
+  overlap most with the topic. That is a keyword match only: for a topic it cannot recognise it falls back to random
+  problems of the same subject, so the tutor's choice is the more reliable of the two.
+- When a topic is given, relevance decides: AMC and MATH problems compete on equal terms instead of AMC going first.
+
 ## Memory
 The tutor keeps a long-term memory that every conversation can read:
 - **What the tutor saves.** During a chat it can call `save_memory` with a preference, a weakness, a strength or a
