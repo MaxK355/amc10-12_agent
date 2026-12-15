@@ -6,16 +6,18 @@ import { fileURLToPath } from "node:url";
 import { SUBJECTS } from "./db.mjs";
 import {
   getAssessment, subjectBreakdown, skillEstimates, recordDiagnosis, savePlan, getActivePlan,
-  findPracticeProblems, useAsExample, createHomework, getHomework, getErrorLog, recordErrorReview, stripAsy,
+  findPracticeProblems, useAsExample, createHomework, getHomework, getErrorLog, recordErrorReview, stripAsy, problemText,
 } from "./learning.mjs";
 import { gradeAnswer } from "./grade.mjs";
 import { MEMORY_KINDS, listMemories, saveMemory, forgetMemory, memoryBlock } from "./memory.mjs";
+import { renderDiagram, DiagramError, ELEMENT_TYPES, DIAGRAM_REFERENCE } from "./diagram.mjs";
 
 // Per-message limits. A model that loops on tools is told to stop, then cut off.
 export const CHECK_ANSWER_LIMIT = 20;
 export const MAX_TOOL_CALLS = 40;
 export const MAX_IDENTICAL_CALLS = 8;
-export const FIND_TOPIC_LIMIT = 6; // topic searches per message before the tool tells the model to stop
+export const FIND_TOPIC_LIMIT = 6;
+export const DRAW_LIMIT = 6; // diagrams drawn per message before the tool tells the model to stop // topic searches per message before the tool tells the model to stop
 
 const COMMON_RULES = `
 You are an encouraging, rigorous AMC 10 coach for a single learner.
@@ -30,6 +32,12 @@ Integrity rules:
 - Prefer the stored solutions returned by tools. AMC past problems have an answer key but no stored solution: solve them yourself.
 - Multiple-choice problems (choices A-E) are answered with a letter; the learner may also type the value.
 - Problems solved with heavy hints are "assisted", not mastered; say so honestly.
+Diagrams:
+- When a geometry explanation, or a problem you pose, needs a figure, call draw_diagram and copy the line it returns into your reply.
+  You cannot see the image: judge it by the coordinates and summary returned, and fix any error or warning (redraw at most twice).
+- Prefer the helpers (triangle, regular_polygon, parallel_lines, tangents, midpoint, foot, intersection) to typing coordinates.
+- Some problems from the bank come with a figure. The learner sees it; you only receive its drawing code when one is
+  stored. When it is missing, ask the learner what the figure shows instead of guessing.
 Memory:
 - Your system prompt and get_learner_summary hold your long-term memory (preferences, weaknesses, strengths, notes) and a digest of recent sessions.
   Rely on it: do not re-teach strengths, adapt to preferences, and watch for listed weaknesses.
@@ -78,6 +86,12 @@ export class TurnBudget {
   constructor() {
     this.checkAnswer = 0;
     this.findTopic = 0;
+    this.draw = 0;
+  }
+  /** Counts one draw_diagram call; returns an error object for the model once the limit is passed. */
+  spendDraw() {
+    if (++this.draw <= DRAW_LIMIT) return null;
+    return { error: `You have drawn ${DRAW_LIMIT} diagrams in this message. Stop drawing and reply with the diagrams you have.` };
   }
   /** Counts one find_topic_problems call; returns an error object for the model once the limit is passed. */
   spendFindTopic() {
@@ -90,15 +104,24 @@ export class TurnBudget {
     return { error: `check_answer limit (${CHECK_ANSWER_LIMIT}) reached for this message. Do not call any tool again in this message: reply to the learner now.` };
   }
 }
-const NO_BUDGET = { spendCheckAnswer: () => null, spendFindTopic: () => null };
+const NO_BUDGET = { spendCheckAnswer: () => null, spendFindTopic: () => null, spendDraw: () => null };
 
 /** A problem as the tutor sees it: statement, choices, verified answer, and the solution when one is stored. */
 const showProblem = (p) => ({
-  id: p.id, subject: p.subject, source: p.source, level: p.level, problem: stripAsy(p.problem_latex),
+  id: p.id, subject: p.subject, source: p.source, level: p.level, problem: problemText(p),
   ...(p.choices ? { choices: JSON.parse(p.choices) } : {}),
   answer: p.answer, ...(p.solution_latex ? { solution: stripAsy(p.solution_latex) } : {}), ...(p.url ? { url: p.url } : {}),
+  ...(p.url ? { url: p.url } : {}),
   ...(p.relevance ? { relevance: p.relevance } : {}),
+  ...(p.figure ? { figures: JSON.parse(p.figure).length } : {}),
+  ...(figureSource(p.problem_latex) ? { figure_source: figureSource(p.problem_latex) } : {}),
 });
+
+/** The drawing code behind a stored figure, if the source kept it: the tutor reads it in place of seeing the image. */
+function figureSource(latex) {
+  const blocks = [...String(latex ?? "").matchAll(/```\s*asy\b([\s\S]*?)(?:```|$)|\[asy\]([\s\S]*?)\[\/asy\]/g)].map((m) => (m[1] ?? m[2]).trim());
+  return blocks.length ? blocks.slice(0, 2).join("\n").slice(0, 900) : null;
+}
 const anySubject = { type: "string", enum: ["Mixed", ...SUBJECTS], description: "Subject to search; Mixed searches every subject" };
 
 /** `ctx` carries the chat id and the per-message budget when the tools belong to a live chat. */
@@ -144,6 +167,29 @@ export function sharedTools(db, ctx = {}) {
           correct: gradeAnswer(expected, given),
           correct_answer: choices ? keys.map((k) => `${k} (${choices[k]})`).join(" or ") : expected.answer,
         });
+      },
+    }),
+    draw_diagram: defineTool("draw_diagram", {
+      description: "Draw a geometry diagram for the learner and get back the coordinates of every named point plus any problems found. After a successful call, copy the 'include' line into your reply to show the diagram. You cannot see the image, so check the returned points, summary and warnings. If it reports an error, fix the description and call again.\n\n" + DIAGRAM_REFERENCE,
+      parameters: obj({
+        elements: {
+          type: "array", minItems: 1, maxItems: 40,
+          items: { type: "object", properties: { type: { type: "string", enum: ELEMENT_TYPES } }, required: ["type"], additionalProperties: true },
+        },
+      }, ["elements"]),
+      skipPermission: true,
+      handler: (args) => {
+        const limit = budget.spendDraw();
+        if (limit) return json(limit);
+        try {
+          const { svg, warnings, points, summary } = renderDiagram(args);
+          const { lastInsertRowid } = db.prepare("INSERT INTO diagrams (chat_id, spec, svg) VALUES (?, ?, ?)").run(ctx.chatId ?? null, JSON.stringify(args.elements).slice(0, 8000), svg);
+          const id = Number(lastInsertRowid);
+          return json({ diagram_id: id, include: `![diagram](diagram:${id})`, summary, points, warnings });
+        } catch (e) {
+          if (e instanceof DiagramError) return json({ error: e.message });
+          throw e;
+        }
       },
     }),
     save_memory: defineTool("save_memory", {
@@ -225,7 +271,8 @@ Workflow:
    Topics should be specific (e.g. "Complementary counting", "Modular arithmetic: remainders").
 4. Summarize the plan and tell the learner to start from the Dashboard.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.save_memory, t.forget_memory,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.save_memory, t.forget_memory, t.draw_diagram,
+
       defineTool("get_test_results", {
         description: "Get the submitted test: score, per-subject breakdown, and every problem with the learner's answer, correctness, time spent, correct answer and official solution.",
         parameters: obj({}),
@@ -284,7 +331,8 @@ Workflow (interactive; one step per message, wait for the learner):
    If the learner asks for a narrower topic within the lesson, search for that narrower topic instead and use it as the homework topic.
    The homework must be about the lesson topic: never assign a problem that is unrelated to it.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems, t.find_topic_problems, t.save_memory, t.forget_memory,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.find_topic_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+
       defineTool("assign_homework", {
         description: "Create the homework set for this lesson. Pass problem_ids: the ids of problems from find_topic_problems that genuinely test the lesson topic (about 5, increasing difficulty, easiest first). Without problem_ids the server picks by keyword match, which can be off-topic.",
         parameters: obj({
@@ -318,7 +366,8 @@ Current activity: HOMEWORK REVIEW of homework #${homeworkId} (already submitted)
 Call get_homework_results. Celebrate what went well, explain each mistake clearly using the stored solution (solve it yourself when none is stored), record_diagnosis for each missed problem, and answer questions. Suggest what to focus on next.
 If you offer extra practice, give problems from find_example_problems (with topic set to "${hw?.topic ?? ""}") rather than writing your own. Check each learner answer with check_answer (one call per answer).`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+
       defineTool("get_homework_results", {
         description: "Get the submitted homework with answers, correctness and solutions.",
         parameters: obj({}),
@@ -348,7 +397,8 @@ Goal: revisit the learner's past mistakes, then confirm the skill with fresh pro
 3. Give 2 fresh problems from find_example_problems (pass topic "${item.topic}") WITHOUT answers, one at a time; check each with check_answer (one call per answer).
 4. Summarize what is now solid and what still needs work, then call complete_review.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+
       defineTool("get_error_log", {
         description: "Get the learner's unresolved past mistakes (problem, their answer, correct answer, stored solution, diagnosis).",
         parameters: obj({ subject: subjectEnum, limit: { type: "integer", minimum: 1, maximum: 20 } }),
@@ -459,6 +509,7 @@ export class Tutor {
       const budget = this.budgets.get(chatId) ?? new TurnBudget();
       budget.checkAnswer = 0;
       budget.findTopic = 0;
+      budget.draw = 0;
       this.budgets.set(chatId, budget);
       const session = await this.#session(chat);
       this.db.prepare("INSERT INTO chat_messages (chat_id, role, content) VALUES (?, 'user', ?)").run(chatId, text);

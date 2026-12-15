@@ -25,6 +25,7 @@ app.use(express.json({ limit: "1mb" }));
 app.use(express.static(join(ROOT, "public")));
 app.use("/vendor/katex", express.static(join(ROOT, "node_modules", "katex", "dist")));
 app.use("/vendor/marked", express.static(join(ROOT, "node_modules", "marked", "lib")));
+app.use("/figures", express.static(join(ROOT, "data", "figures"), { maxAge: "30d" })); // rendered figures of stored problems
 
 const wrap = (fn) => (req, res) => {
   try {
@@ -53,6 +54,14 @@ app.post("/api/tests/:id/submit", wrap((req) => {
 app.get("/api/memory", wrap(() => ({ kinds: MEMORY_KINDS, memories: listMemories(db) })));
 app.post("/api/memory", wrap((req) => saveMemory(db, { kind: req.body?.kind ?? "note", content: req.body?.content, origin: "learner" })));
 app.delete("/api/memory/:id", wrap((req) => forgetMemory(db, id(req))));
+
+// A diagram the tutor drew (draw_diagram tool), as an image.
+app.get("/api/diagrams/:id.svg", wrap((req, res) => {
+  const d = db.prepare("SELECT svg FROM diagrams WHERE id = ?").get(id(req));
+  if (!d) return res.status(404).json({ error: "Not found" });
+  res.set("Cache-Control", "public, max-age=31536000, immutable");
+  res.type("image/svg+xml").send(d.svg);
+}));
 
 app.get("/api/plan", wrap(() => getActivePlan(db)));
 app.post("/api/plan/items/:id/done", wrap((req) => {

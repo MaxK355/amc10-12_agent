@@ -52,3 +52,5 @@ details { margin-top: 8px; } summary { cursor: pointer; color: #0969da; font-siz
 #memory-form input { flex: 1; min-width: 240px; padding: 6px 8px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; }
 #memory-form select, #test-source { padding: 5px 6px; border: 1px solid #d0d7de; border-radius: 6px; font: inherit; }
 .msg.tool .args { color: #8c959f; }
+img.diagram, .problem img[src^="/figures/"] { display: block; max-width: 360px; max-height: 300px; height: auto; margin: 10px 0; border: 1px solid #eaeef2; border-radius: 6px; background: #fff; }
+.msg.assistant img.diagram { max-width: 100%; }

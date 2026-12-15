@@ -3,17 +3,15 @@
 // Defaults: data/raw/amc/all_problems.jsonl and data/raw/amc/amc10_atlas.json
 // (see the amc-scraper project for how those files are produced).
 import { existsSync, readFileSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { openDb, tx } from "../server/db.mjs";
+import { openDb, tx, amcPool } from "../server/db.mjs";
 import { classifySubject } from "./classify-subject.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const RAW_DIR = join(ROOT, "data", "raw", "amc");
 const PROBLEMS = process.argv[2] ?? join(RAW_DIR, "all_problems.jsonl");
 const ATLAS = process.argv[3] ?? join(RAW_DIR, "amc10_atlas.json");
-const ASSESSMENT_SHARE = 50; // percent of usable problems reserved for tests
 
 // Hand corrections keyed "EXAM#NUMBER", mirroring amc-scraper/overrides.json.
 const OVERRIDES = {
@@ -91,7 +89,7 @@ for (const r of rows) {
   const subject = classifySubject(problem);
   const level = amcLevel(r.exam, r.number);
   const usable = !hasDiagram; // problems that need a missing figure are stored but never served
-  const pool = usable && parseInt(createHash("sha256").update(id).digest("hex").slice(0, 8), 16) % 100 < ASSESSMENT_SHARE ? "assessment" : "practice";
+  const pool = usable ? amcPool(id) : "practice"; // problems that need a missing figure are stored but never served
   stats.imported++;
   stats[pool]++;
   if (hasDiagram) stats.withDiagram++;

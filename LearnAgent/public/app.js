@@ -27,8 +27,15 @@ function rich(text) {
   s = s.replace(/\\\(([\s\S]+?)\\\)/g, (_, t) => put(t, false));
   s = s.replace(/\$([^$\n]+?)\$/g, (_, t) => put(t, false));
   s = s.replace(/\\begin\{(align\*?|equation\*?|eqnarray\*?)\}([\s\S]+?)\\end\{\1\}/g, (_, env, t) => put(`\\begin{aligned}${t}\\end{aligned}`, true));
+  // A diagram the tutor drew: ![…](diagram:N) becomes an image served by the API.
+  const figures = [];
+  s = s.replace(/!\[([^\]]*)\]\(diagram:(\d+)\)/g, (_, alt, n) => {
+    figures.push(`<img class="diagram" src="/api/diagrams/${Number(n)}.svg" alt="${esc(alt)}" loading="lazy">`);
+    return `\u0000G${figures.length - 1}\u0000`;
+  });
   s = s.replaceAll(DOLLAR, "\\$");
   let html = marked.parse(s, { breaks: true });
+  html = html.replace(/\u0000G(\d+)\u0000/g, (_, i) => figures[+i]);
   html = html.replace(/\u0000M(\d+)\u0000/g, (_, i) => {
     const m = maths[+i];
     try {
@@ -139,12 +146,14 @@ async function renderDashboard() {
 /** Long-term memory: notes the tutor keeps across every conversation. */
 function renderMemory(memory) {
   if (!memory) return "";
+  // The dashboard sends {kinds, memories}; a bare list from an older server is accepted too.
+  const { kinds, memories } = Array.isArray(memory) ? { kinds: { preference: "", weakness: "", strength: "", note: "" }, memories: memory } : memory;
   return `<div class="card">
     <h2>What your tutor remembers</h2>
     <p class="muted">Notes the tutor keeps across all conversations and reads at the start of each one. Delete anything that is wrong, or add something you want it to know.</p>
-    <ul class="memory">${memory.memories.length ? memory.memories.map((m) => `
+    <ul class="memory">${memories.length ? memories.map((m) => `
       <li><span class="pill">${esc(m.kind)}</span> ${esc(m.content)} <button class="secondary" data-forget="${m.id}" title="Forget this">×</button></li>`).join("") : `<li class="muted">Nothing yet.</li>`}</ul>
-    <form id="memory-form"><select id="memory-kind">${Object.entries(memory.kinds).map(([k, v]) => `<option value="${k}" ${k === "note" ? "selected" : ""}>${k}</option>`).join("")}</select>
+    <form id="memory-form"><select id="memory-kind">${Object.entries(kinds).map(([k, v]) => `<option value="${k}" ${k === "note" ? "selected" : ""}>${k}</option>`).join("")}</select>
       <input id="memory-text" maxlength="300" placeholder="e.g. I haven't learned logarithms yet" required>
       <button>Remember this</button></form>
   </div>`;

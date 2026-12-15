@@ -37,8 +37,9 @@ Things to know about the AMC data:
   that mix topics, which blurs the per-subject mastery estimates. Edit the rules there to correct a pattern.
 - **Difficulty is estimated from the problem number** (1–5 → level 1, …, 21–25 → level 5; AMC 12 is shifted
   because its problems run harder).
-- **296 of the 2,510 problems need a figure** that the dataset does not include. They are stored but never
-  served, so 2,214 are usable. Another 14 were skipped for having no usable choices or corrupted text.
+- **296 of the 2,510 problems need a figure.** Another 14 were skipped for having no usable choices or corrupted text.
+  `npm run figures` makes figure problems servable (see **Figures**): 2,479 AMC and 9,882 MATH problems are usable,
+  and only 55 problems still lack a figure.
 
 ## Homework and practice problems
 Practice and homework problems come from the problem bank and are chosen to match the topic of the plan item:
@@ -50,6 +51,30 @@ Practice and homework problems come from the problem bank and are chosen to matc
   overlap most with the topic. That is a keyword match only: for a topic it cannot recognise it falls back to random
   problems of the same subject, so the tutor's choice is the more reliable of the two.
 - When a topic is given, relevance decides: AMC and MATH problems compete on equal terms instead of AMC going first.
+
+## Figures
+The tutor can draw a diagram, and stored problems can show their real figure.
+
+**Diagrams the tutor draws.** In any chat the tutor can call `draw_diagram`, which describes a figure with points,
+lines, circles, arcs and angle marks. The server draws it as an image and returns the coordinates of every point
+and any problems it found, because the tutor cannot see what it drew. For common figures it supplies only the
+measures and helpers do the geometry: a triangle from its angles or sides, a regular polygon, parallel lines with
+a transversal, tangent lines to a circle, a midpoint, the foot of a perpendicular, or the intersection of two lines.
+
+**Figures of stored problems.** `npm run figures` handles problems that need a figure:
+- AMC 10 problems: the figure is downloaded from AoPS's image host using `data/raw/amc/amc10_atlas.json`.
+- Problems whose source kept Asymptote drawing code: compiled to SVG. This needs Asymptote (`brew install asymptote`)
+  and TeX Live (`brew install --cask basictex`, then `sudo tlmgr install dvisvgm`) plus Ghostscript
+  (`brew install ghostscript`). Drawing code that calls the system or reads files is never compiled.
+- Much of the stored drawing code was written for AoPS's Olympiad package, which no longer ships with Asymptote; the
+  script downloads it once to `data/asy/olympiad.asy` and adds the imports those blocks assume.
+
+A problem becomes servable once every one of its figures exists, and the image appears with the problem on tests,
+homework and in the tutor's results. The files are in `data/figures/`, which is not committed. Running the script
+again only processes problems that still lack a figure.
+
+The tutor cannot see a stored figure either. When the source kept the drawing code it receives that; otherwise it
+should ask you what the figure shows.
 
 ## Memory
 The tutor keeps a long-term memory that every conversation can read:
@@ -66,9 +91,10 @@ calls are also capped per message in case a model loops: `check_answer` refuses 
 aborted after 40 tool calls or 8 identical ones.
 
 ## Dev
-- `npm test` runs the unit tests (grading, test assembly, plan, homework, AMC import, memory, tool limits)
+- `npm run figures` downloads or compiles the figures of stored problems
+- `npm test` runs the unit tests (grading, test assembly, plan, homework, AMC import, memory, tool limits, diagrams)
 - `npm run reset` wipes your progress (tests, plans, homework, chats, memory) but keeps the problem bank, after saving a backup in `data/`
 - `node scripts/e2e.mjs http://localhost:3000` runs a full flow against a running server (uses the real LLM, takes about 3 min, and writes to the DB; set `LEARN_DB` to a copy if you want)
 
 ## POC limitations
-No way to sit a whole past paper as one test; AMC problems have no stored solutions; problems that need a figure are never served; JS answer checker instead of SymPy; native tools only (no MCP servers yet); vanilla JS UI.
+No way to sit a whole past paper as one test; AMC problems have no stored solutions; 55 problems still lack a figure; the tutor cannot see images; JS answer checker instead of SymPy; native tools only (no MCP servers yet); vanilla JS UI.

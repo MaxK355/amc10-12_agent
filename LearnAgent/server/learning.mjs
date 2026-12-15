@@ -1,7 +1,7 @@
 // Deterministic learning services: test assembly, scoring, skills, plans, homework.
 import { SUBJECTS, tx } from "./db.mjs";
 import { gradeAnswer } from "./grade.mjs";
-import { listMemories } from "./memory.mjs";
+import { MEMORY_KINDS, listMemories } from "./memory.mjs";
 
 // Tests, homework and lesson examples prefer AMC past problems and fall back to the MATH dataset.
 const SOURCES = { amc: "AMC", math: "MATH", mixed: null };
@@ -56,10 +56,26 @@ export function stripAsy(latex) {
   return latex.replace(DIAGRAM_RE, "\n*(diagram omitted)*\n");
 }
 
+/**
+ * The problem statement with each drawing block replaced by its rendered image. Images whose problem text
+ * has no drawing block (the source dropped it) are appended.
+ */
+export function problemText(r) {
+  const figures = r.figure ? JSON.parse(r.figure) : [];
+  let next = 0;
+  const text = String(r.problem_latex ?? "").replace(DIAGRAM_RE, () => {
+    const f = figures[next++];
+    return f ? `\n\n![figure](${f.src})\n\n` : "\n*(diagram omitted)*\n";
+  });
+  return text + figures.slice(next).map((f) => `\n\n![figure](${f.src})\n\n`).join("");
+}
+
 /** Problem fields from a `problems` row that every learner-facing payload shares. */
 function present(r) {
+  const figures = r.figure ? JSON.parse(r.figure) : [];
   return {
-    problem: stripAsy(r.problem_latex),
+    problem: problemText(r),
+    ...(figures.length ? { figures: figures.length } : {}),
     ...(r.choices ? { choices: JSON.parse(r.choices) } : {}),
     ...(r.url ? { url: r.url } : {}),
   };
@@ -106,7 +122,7 @@ export function getAssessment(db, id, { includeSolutions = false } = {}) {
   const a = db.prepare("SELECT * FROM assessments WHERE id = ?").get(id);
   if (!a) return null;
   const submitted = !!a.submitted_at;
-  const items = db.prepare(`SELECT ai.position, p.id, p.subject, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url,
+  const items = db.prepare(`SELECT ai.position, p.id, p.subject, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url, p.figure,
       at.answer AS given, at.correct, at.time_sec, at.id AS attempt_id
     FROM assessment_items ai JOIN problems p ON p.id = ai.problem_id
     LEFT JOIN attempts at ON at.context = 'test' AND at.context_id = ai.assessment_id AND at.problem_id = p.id
@@ -294,7 +310,7 @@ export function findPracticeProblems(db, { subject, topic = null, level_min = 1,
   for (const src of sources) {
     const need = limit - rows.length;
     if (limit >= 0 && need <= 0) break;
-    const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
+    const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url, figure FROM problems
       WHERE pool = 'practice' AND level BETWEEN ? AND ? AND has_diagram = 0
         AND id NOT IN (SELECT problem_id FROM exposures) ${subject ? "AND subject = ?" : ""} ${src ? "AND source = ?" : ""}
         ${rows.length ? `AND id NOT IN (${rows.map(() => "?").join(",")})` : ""}
@@ -311,7 +327,7 @@ export function useAsExample(db, problemId) {
 
 /** Problems chosen by id (by the tutor): each must be an unseen practice problem it was offered. */
 function pickProblems(db, ids, subject) {
-  const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url FROM problems
+  const q = `SELECT id, source, subject, level, problem_latex, solution_latex, answer, choices, url, figure FROM problems
     WHERE id = ? AND pool = 'practice' AND has_diagram = 0 AND id NOT IN (SELECT problem_id FROM exposures) ${subject ? "AND subject = ?" : ""}`;
   return [...new Set(ids)].map((id) => {
     const r = db.prepare(q).get(...(subject ? [id, subject] : [id]));
@@ -347,7 +363,7 @@ export function getHomework(db, id, { includeSolutions = false } = {}) {
   if (!h) return null;
   const submitted = !!h.submitted_at;
   const reveal = submitted && includeSolutions;
-  const items = db.prepare(`SELECT hi.position, p.id, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url, at.answer AS given, at.correct
+  const items = db.prepare(`SELECT hi.position, p.id, p.level, p.problem_latex, p.solution_latex, p.answer, p.choices, p.url, p.figure, at.answer AS given, at.correct
     FROM homework_items hi JOIN problems p ON p.id = hi.problem_id
     LEFT JOIN attempts at ON at.context = 'homework' AND at.context_id = hi.homework_id AND at.problem_id = p.id
     WHERE hi.homework_id = ? ORDER BY hi.position`).all(id);
@@ -388,7 +404,7 @@ export function submitHomework(db, id, answers) {
 export function dashboard(db) {
   return {
     skills: skillEstimates(db),
-    memory: listMemories(db),
+    memory: { kinds: MEMORY_KINDS, memories: listMemories(db) },
     assessments: db.prepare("SELECT id, kind, created_at, submitted_at, score FROM assessments ORDER BY id DESC LIMIT 10").all(),
     plan: getActivePlan(db),
     homework: db.prepare("SELECT id, subject, topic, created_at, submitted_at, score FROM homework ORDER BY id DESC LIMIT 10").all(),

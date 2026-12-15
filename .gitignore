@@ -9,3 +9,7 @@ LearnAgent/data/*.bak*
 # AMC problem data (MAA copyright) and local database backups — keep local only
 LearnAgent/data/raw/amc/
 LearnAgent/data/learn-backup-*.db
+
+# Rendered problem figures (MAA copyright for AMC problems) — keep local only
+LearnAgent/data/figures/
+LearnAgent/data/asy/

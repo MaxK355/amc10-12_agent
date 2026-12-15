@@ -135,7 +135,7 @@ test("memory is saved once per idea, can be forgotten, and is included in the tu
   forgetMemory(db, first.id);
   assert.equal(listMemories(db).length, 2);
   assert.throws(() => forgetMemory(db, first.id), /not found/);
-  assert.equal(dashboard(db).memory.length, 2);
+  assert.equal(dashboard(db).memory.memories.length, 2);
 });
 
 test("check_answer grades a learner answer and refuses to loop", () => {

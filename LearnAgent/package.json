@@ -7,6 +7,7 @@
   "scripts": {
     "ingest": "node ingest/import-math.mjs",
     "ingest:amc": "node ingest/import-amc.mjs",
+    "figures": "node ingest/render-figures.mjs",
     "start": "node server/index.mjs",
     "reset": "node scripts/reset-progress.mjs",
     "test": "node --test \"test/*.test.mjs\""

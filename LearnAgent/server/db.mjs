@@ -1,10 +1,16 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 export const DB_PATH = process.env.LEARN_DB ?? join(ROOT, "data", "learn.db");
+
+/** Half of the servable AMC problems are reserved for tests. The split is fixed per problem. */
+export function amcPool(id) {
+  return parseInt(createHash("sha256").update(id).digest("hex").slice(0, 8), 16) % 100 < 50 ? "assessment" : "practice";
+}
 
 export const SUBJECTS = ["Prealgebra", "Algebra", "Counting & Probability", "Number Theory", "Geometry"];
 
@@ -22,7 +28,8 @@ CREATE TABLE IF NOT EXISTS problems (
   has_diagram INTEGER NOT NULL DEFAULT 0,
   pool TEXT NOT NULL,                 -- assessment | practice
   choices TEXT,                       -- JSON {A..E} for multiple-choice problems, NULL for free response
-  url TEXT                            -- source page (AoPS wiki for AMC problems)
+  url TEXT,                           -- source page (AoPS wiki for AMC problems)
+  figure TEXT                          -- JSON [{src, alt}] image files shown with the problem, when rendered
 );
 CREATE INDEX IF NOT EXISTS idx_problems_pool ON problems(pool, subject, level);
 CREATE INDEX IF NOT EXISTS idx_problems_source ON problems(pool, source);
@@ -131,6 +138,14 @@ CREATE TABLE IF NOT EXISTS chat_messages (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS diagrams (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER,
+  spec TEXT NOT NULL,                 -- the tutor's description of the figure
+  svg TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS memories (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   kind TEXT NOT NULL,                 -- preference | weakness | strength | note
@@ -146,6 +161,7 @@ CREATE TABLE IF NOT EXISTS memories (
 const MIGRATIONS = [
   ["problems", "choices", "TEXT"],
   ["problems", "url", "TEXT"],
+  ["problems", "figure", "TEXT"],
   ["chat_messages", "args", "TEXT"],
 ];
 
