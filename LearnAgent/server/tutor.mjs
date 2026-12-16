@@ -11,13 +11,15 @@ import {
 import { gradeAnswer } from "./grade.mjs";
 import { MEMORY_KINDS, listMemories, saveMemory, forgetMemory, memoryBlock } from "./memory.mjs";
 import { renderDiagram, DiagramError, ELEMENT_TYPES, DIAGRAM_REFERENCE } from "./diagram.mjs";
+import { freshNumbers } from "./numbers.mjs";
 
 // Per-message limits. A model that loops on tools is told to stop, then cut off.
 export const CHECK_ANSWER_LIMIT = 20;
 export const MAX_TOOL_CALLS = 40;
 export const MAX_IDENTICAL_CALLS = 8;
 export const FIND_TOPIC_LIMIT = 6;
-export const DRAW_LIMIT = 6; // diagrams drawn per message before the tool tells the model to stop // topic searches per message before the tool tells the model to stop
+export const DRAW_LIMIT = 6; // diagrams drawn per message before the tool tells the model to stop
+export const FRESH_NUMBERS_LIMIT = 8; // fresh-number draws per message // topic searches per message before the tool tells the model to stop
 
 const COMMON_RULES = `
 You are an encouraging, rigorous AMC 10 coach for a single learner.
@@ -27,6 +29,7 @@ Integrity rules:
 - Use problems from the problem bank (find_example_problems, find_topic_problems, error log): their answers are verified.
   Practice and homework must be about the topic of the lesson or plan item; pick problems that test that topic.
   Write your own problem only when the bank cannot provide one, and only when you are certain of its answer without tools.
+  A problem you write yourself must take its numbers from fresh_numbers; it only hands out values that have not been used recently.
 - Do your own arithmetic and show the steps. check_answer grades an answer the learner has submitted: call it once per learner
   answer, and never to verify your own computations.
 - Prefer the stored solutions returned by tools. AMC past problems have an answer key but no stored solution: solve them yourself.
@@ -87,6 +90,12 @@ export class TurnBudget {
     this.checkAnswer = 0;
     this.findTopic = 0;
     this.draw = 0;
+    this.fresh = 0;
+  }
+  /** Counts one fresh_numbers call; returns an error object for the model once the limit is passed. */
+  spendFreshNumbers() {
+    if (++this.fresh <= FRESH_NUMBERS_LIMIT) return null;
+    return { error: `You have drawn fresh numbers ${FRESH_NUMBERS_LIMIT} times in this message. Write the problems from the numbers you already have, or offer problems from the bank instead.` };
   }
   /** Counts one draw_diagram call; returns an error object for the model once the limit is passed. */
   spendDraw() {
@@ -104,7 +113,7 @@ export class TurnBudget {
     return { error: `check_answer limit (${CHECK_ANSWER_LIMIT}) reached for this message. Do not call any tool again in this message: reply to the learner now.` };
   }
 }
-const NO_BUDGET = { spendCheckAnswer: () => null, spendFindTopic: () => null, spendDraw: () => null };
+const NO_BUDGET = { spendCheckAnswer: () => null, spendFindTopic: () => null, spendDraw: () => null, spendFreshNumbers: () => null };
 
 /** A problem as the tutor sees it: statement, choices, verified answer, and the solution when one is stored. */
 const showProblem = (p) => ({
@@ -192,6 +201,25 @@ export function sharedTools(db, ctx = {}) {
         }
       },
     }),
+    fresh_numbers: defineTool("fresh_numbers", {
+      description: "Draw the numbers for a problem you write yourself. Returns values between min and max (in steps of step) that have not been used recently in a problem you wrote, and marks them used; a value frees up again only after you have written thousands of words, so the learner does not see the same numbers twice in a session. Call it before writing the problem and build the problem from exactly the values it returns, using only the values the problem needs.",
+      parameters: obj({
+        min: { type: "number" },
+        max: { type: "number" },
+        step: { type: "number", description: "Spacing between allowed values (default 1; use 0.5 or 0.25 for quarters)" },
+        count: { type: "integer", minimum: 1, maximum: 10, description: "How many values (default 2)" },
+      }, ["min", "max"]),
+      skipPermission: true,
+      handler: (args) => {
+        const limit = budget.spendFreshNumbers();
+        if (limit) return json(limit);
+        try {
+          return json(freshNumbers(db, { ...args, chat_id: ctx.chatId ?? null }));
+        } catch (e) {
+          return json({ error: e.message });
+        }
+      },
+    }),
     save_memory: defineTool("save_memory", {
       description: "Keep something durable about this learner for all future sessions. kinds: preference (how they like to be taught), weakness (a persistent misconception or gap), strength (a skill now solid), note (goal, background, constraint). Save at most 2 per session and only what is new.",
       parameters: obj({
@@ -271,7 +299,8 @@ Workflow:
    Topics should be specific (e.g. "Complementary counting", "Modular arithmetic: remainders").
 4. Summarize the plan and tell the learner to start from the Dashboard.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.save_memory, t.forget_memory, t.draw_diagram,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.save_memory, t.forget_memory, t.draw_diagram, t.fresh_numbers,
+
 
       defineTool("get_test_results", {
         description: "Get the submitted test: score, per-subject breakdown, and every problem with the learner's answer, correctness, time spent, correct answer and official solution.",
@@ -331,7 +360,8 @@ Workflow (interactive; one step per message, wait for the learner):
    If the learner asks for a narrower topic within the lesson, search for that narrower topic instead and use it as the homework topic.
    The homework must be about the lesson topic: never assign a problem that is unrelated to it.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems, t.find_topic_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.find_topic_problems, t.save_memory, t.forget_memory, t.draw_diagram, t.fresh_numbers,
+
 
       defineTool("assign_homework", {
         description: "Create the homework set for this lesson. Pass problem_ids: the ids of problems from find_topic_problems that genuinely test the lesson topic (about 5, increasing difficulty, easiest first). Without problem_ids the server picks by keyword match, which can be off-topic.",
@@ -366,7 +396,8 @@ Current activity: HOMEWORK REVIEW of homework #${homeworkId} (already submitted)
 Call get_homework_results. Celebrate what went well, explain each mistake clearly using the stored solution (solve it yourself when none is stored), record_diagnosis for each missed problem, and answer questions. Suggest what to focus on next.
 If you offer extra practice, give problems from find_example_problems (with topic set to "${hw?.topic ?? ""}") rather than writing your own. Check each learner answer with check_answer (one call per answer).`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+      t.get_learner_summary, t.check_answer, t.record_diagnosis, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram, t.fresh_numbers,
+
 
       defineTool("get_homework_results", {
         description: "Get the submitted homework with answers, correctness and solutions.",
@@ -397,7 +428,8 @@ Goal: revisit the learner's past mistakes, then confirm the skill with fresh pro
 3. Give 2 fresh problems from find_example_problems (pass topic "${item.topic}") WITHOUT answers, one at a time; check each with check_answer (one call per answer).
 4. Summarize what is now solid and what still needs work, then call complete_review.`,
     tools: [
-      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram,
+      t.get_learner_summary, t.check_answer, t.find_example_problems, t.save_memory, t.forget_memory, t.draw_diagram, t.fresh_numbers,
+
 
       defineTool("get_error_log", {
         description: "Get the learner's unresolved past mistakes (problem, their answer, correct answer, stored solution, diagnosis).",
@@ -510,6 +542,7 @@ export class Tutor {
       budget.checkAnswer = 0;
       budget.findTopic = 0;
       budget.draw = 0;
+      budget.fresh = 0;
       this.budgets.set(chatId, budget);
       const session = await this.#session(chat);
       this.db.prepare("INSERT INTO chat_messages (chat_id, role, content) VALUES (?, 'user', ?)").run(chatId, text);

@@ -51,6 +51,9 @@ Practice and homework problems come from the problem bank and are chosen to matc
   overlap most with the topic. That is a keyword match only: for a topic it cannot recognise it falls back to random
   problems of the same subject, so the tutor's choice is the more reliable of the two.
 - When a topic is given, relevance decides: AMC and MATH problems compete on equal terms instead of AMC going first.
+- If the tutor writes a problem itself (only when the bank cannot supply one), it must draw its numbers with the
+  `fresh_numbers` tool. A number is not handed out again until about 10,000 words of tutoring have been written since it
+  was last used, so the same values do not come back in the same session. `FRESH_NUMBERS_COOLDOWN_WORDS` overrides that.
 
 ## Figures
 The tutor can draw a diagram, and stored problems can show their real figure.
