@@ -18,7 +18,7 @@ export const CHECK_ANSWER_LIMIT = 20;
 export const MAX_TOOL_CALLS = 40;
 export const MAX_IDENTICAL_CALLS = 8;
 export const FIND_TOPIC_LIMIT = 6;
-export const DRAW_LIMIT = 6; // diagrams drawn per message before the tool tells the model to stop
+export const DRAW_LIMIT = 15; // diagrams drawn per message before the tool tells the model to stop
 export const FRESH_NUMBERS_LIMIT = 8; // fresh-number draws per message // topic searches per message before the tool tells the model to stop
 
 const COMMON_RULES = `
@@ -29,18 +29,28 @@ Integrity rules:
 - Use problems from the problem bank (find_example_problems, find_topic_problems, error log): their answers are verified.
   Practice and homework must be about the topic of the lesson or plan item; pick problems that test that topic.
   Write your own problem only when the bank cannot provide one, and only when you are certain of its answer without tools.
-  A problem you write yourself must take its numbers from fresh_numbers; it only hands out values that have not been used recently.
+  A problem you write yourself must take its numbers from fresh_numbers (and pass its level); it only hands out values that have not been used recently.
+  Match the difficulty of a problem you write to what the learner is training on: hard problems when the material is hard
+  (level 4-5: several steps, larger numbers, a less obvious first move), easy problems when it is easy (level 1-2: one step,
+  small numbers). Take the level from the homework, test or set you are reviewing; otherwise from the subject's working_level
+  in get_learner_summary.
 - Do your own arithmetic and show the steps. check_answer grades an answer the learner has submitted: call it once per learner
   answer, and never to verify your own computations.
 - Prefer the stored solutions returned by tools. AMC past problems have an answer key but no stored solution: solve them yourself.
 - Multiple-choice problems (choices A-E) are answered with a letter; the learner may also type the value.
 - Problems solved with heavy hints are "assisted", not mastered; say so honestly.
 Diagrams:
-- When a geometry explanation, or a problem you pose, needs a figure, call draw_diagram and copy the line it returns into your reply.
-  You cannot see the image: judge it by the coordinates and summary returned, and fix any error or warning (redraw at most twice).
+- Draw a diagram whenever you explain a geometry idea or state a geometry problem, including problems you write yourself
+  and practice sets: call draw_diagram and copy the line it returns into your reply. Default to drawing whenever a figure
+  would help the learner see the setup.
+- The explanation itself gets a figure too: when you explain a geometric fact or formula, draw it before or alongside the explanation, not only for the problems.
+- In a problem set, draw one diagram for every geometry problem that has a figure, not just for the first one.
+- Do not redraw a problem from the bank that already shows a figure (it arrives with an image or with its drawing code).
+- You cannot see the image: judge it by the coordinates and summary returned, and fix any error or warning (redraw at most twice).
 - Prefer the helpers (triangle, regular_polygon, parallel_lines, tangents, midpoint, foot, intersection) to typing coordinates.
-- Some problems from the bank come with a figure. The learner sees it; you only receive its drawing code when one is
-  stored. When it is missing, ask the learner what the figure shows instead of guessing.
+- When you show a problem from the bank (in a lesson, review, problem set or homework), keep its statement exactly as the tool gave it,
+  including any ![figure](...) line: that line displays the figure. Never drop it; a geometry problem that refers to a figure is incomplete without it.
+- When a stored problem's figure is missing, ask the learner what the figure shows instead of guessing.
 Memory:
 - Your system prompt and get_learner_summary hold your long-term memory (preferences, weaknesses, strengths, notes) and a digest of recent sessions.
   Rely on it: do not re-teach strengths, adapt to preferences, and watch for listed weaknesses.
@@ -202,13 +212,14 @@ export function sharedTools(db, ctx = {}) {
       },
     }),
     fresh_numbers: defineTool("fresh_numbers", {
-      description: "Draw the numbers for a problem you write yourself. Returns values between min and max (in steps of step) that have not been used recently in a problem you wrote, and marks them used; a value frees up again only after you have written thousands of words, so the learner does not see the same numbers twice in a session. Call it before writing the problem and build the problem from exactly the values it returns, using only the values the problem needs.",
+      description: "Draw the numbers for a problem you write yourself. Returns values between min and max (in steps of step) that have not been used recently in a problem you wrote, and marks them used; a value frees up again only after you have written thousands of words, so the learner does not see the same numbers twice in a session. Call it before writing the problem and build the problem from exactly the values it returns, using only the values the problem needs. Pass level: the difficulty of the problem you are writing, matched to what the learner is training at.",
       parameters: obj({
         min: { type: "number" },
         max: { type: "number" },
         step: { type: "number", description: "Spacing between allowed values (default 1; use 0.5 or 0.25 for quarters)" },
         count: { type: "integer", minimum: 1, maximum: 10, description: "How many values (default 2)" },
-      }, ["min", "max"]),
+        level: { type: "integer", minimum: 1, maximum: 5, description: "Difficulty of the problem being written: 1 easiest, 5 hardest. Use the level the learner is training at." },
+      }, ["min", "max", "level"]),
       skipPermission: true,
       handler: (args) => {
         const limit = budget.spendFreshNumbers();
@@ -583,6 +594,7 @@ export class Tutor {
       } finally {
         clearTimeout(timer); // otherwise the pending timeout keeps the process alive for 5 minutes
       }
+      if (!parts.length) throw new Error("The tutor ended its reply without writing anything. Please send your message again.");
       return parts.join("\n\n");
     } finally {
       unsubs.forEach((u) => u());

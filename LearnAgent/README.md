@@ -54,6 +54,10 @@ Practice and homework problems come from the problem bank and are chosen to matc
 - If the tutor writes a problem itself (only when the bank cannot supply one), it must draw its numbers with the
   `fresh_numbers` tool. A number is not handed out again until about 10,000 words of tutoring have been written since it
   was last used, so the same values do not come back in the same session. `FRESH_NUMBERS_COOLDOWN_WORDS` overrides that.
+- The tutor also passes the difficulty of its problem (level 1–5) and matches it to what the learner is training on: the
+  level of the homework, test or set being reviewed, or the subject's `working_level` from `get_learner_summary` (the
+  average level of the last 10 attempts, or the mastery estimate when there are none). Hard training gets hard generated
+  problems; easy training gets easy ones.
 
 ## Figures
 The tutor can draw a diagram, and stored problems can show their real figure.

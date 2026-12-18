@@ -129,3 +129,24 @@ test("draw_diagram stores the image, returns a line to include, and refuses inva
   for (let i = 0; i <= DRAW_LIMIT; i++) last = JSON.parse(draw_diagram.handler({ elements: [{ type: "point", name: "A", x: 1, y: 1 }] }));
   assert.match(last.error, /Stop drawing/);
 });
+
+test("length labels sit beside their side, do not double point names, and polygon sides can carry values", () => {
+  // A point is labelled once even when a label element repeats its name at it.
+  const once = svgOf([
+    { type: "point", name: "A", x: 0, y: 0 }, { type: "point", name: "B", x: 4, y: 0 },
+    { type: "segment", from: "A", to: "B", length: "4" },
+    { type: "label", text: "A", at: "A", dx: -18, dy: 14 },
+  ]);
+  assert.equal((once.svg.match(/>A<\/text>/g) ?? []).length, 1);
+  assert.equal((once.svg.match(/>4<\/text>/g) ?? []).length, 1);
+  assert.ok(once.svg.includes('paint-order=\"stroke\"')); // white halo keeps lines off the text
+  // The length label is offset from the line's midpoint, not on it.
+  const midY = Math.round(((once.svg.match(/<line[^>]*y1="([\d.]+)"[^>]*y2="([\d.]+)"/) ?? []).slice(1)).reduce((s, v) => s + Number(v), 0) / 2);
+  const lenY = Number((once.svg.match(/<text x="[\d.]+" y="([\d.]+)"[^>]*>4<\/text>/) ?? [])[1]);
+  assert.ok(Math.abs(lenY - midY) >= 8);
+
+  // A polygon can label its sides; an unknown side is rejected.
+  const quad = svgOf([{ type: "regular_polygon", sides: 4 }, { type: "polygon", points: ["A", "B", "C", "D"], labels: { AB: "7", CD: "12" } }]);
+  assert.ok(quad.svg.includes(">7</text>") && quad.svg.includes(">12</text>"));
+  assert.throws(() => svgOf([{ type: "regular_polygon", sides: 4 }, { type: "polygon", points: ["A", "B", "C", "D"], labels: { AE: "3" } }]), /must be a side written as its two point names/);
+});

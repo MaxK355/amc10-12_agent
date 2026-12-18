@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS generated_numbers (
   value REAL PRIMARY KEY,             -- a number used in a problem the tutor wrote
   range TEXT NOT NULL,                -- the range it was drawn from, e.g. 1..20 step 1
   used_words INTEGER NOT NULL,        -- the tutor's word count when it was last used (reuse after COOLDOWN_WORDS)
+  level INTEGER,                      -- difficulty of the problem it was used in (1-5)
   chat_id INTEGER,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -170,6 +171,7 @@ const MIGRATIONS = [
   ["problems", "choices", "TEXT"],
   ["problems", "url", "TEXT"],
   ["problems", "figure", "TEXT"],
+  ["generated_numbers", "level", "INTEGER"],
   ["chat_messages", "args", "TEXT"],
 ];
 

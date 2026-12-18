@@ -52,13 +52,13 @@ export const ELEMENT_TYPES = [
 export const DIAGRAM_REFERENCE = `Each element is {"type": "...", ...fields}. Points are named points. A helper creates named points, so list it before the elements that use them.
 Elements:
 - point {name, x, y}: defines a named point; a dot and its name are drawn.
-- segment {from, to, dashed?, label?, length?}: joins two named points. length writes the value beside it.
+- segment {from, to, dashed?, label?, length?}: joins two named points. label (or length) is written beside the middle of the segment, clear of the line: use it for a side length.
 - line {from, to, dashed?}: the straight line through two named points, extended past both.
-- polygon {points: [names], fill?, dashed?}: closed polygon through named points.
+- polygon {points: [names], fill?, dashed?, labels?}: closed polygon through named points. labels like {"AB": "7", "BC": "24"} writes each value beside that side (name the side by its two points). Use it for the side lengths; do not put length labels at a vertex.
 - circle {center, radius | through: [3 names], fill?, dashed?}: center is a named point.
 - arc {center, from, to}: arc centred at a named point from one named point to another.
 - angle {points: [A, B, C], label?, right?}: marks the angle with its vertex at B. right draws a square mark.
-- label {text, at, dx?, dy?}: text at a named point, shifted by dx, dy pixels.
+- label {text, at, dx?, dy?}: extra text at a named point, shifted by dx, dy pixels. Points are already labelled with their names, so never add a label repeating a point's own name.
 - axes {xmin?, xmax?, ymin?, ymax?, grid?}: coordinate plane, default -5 to 5. List it before anything drawn on it.
 - shade {polygon: [names]} or {circle: name}: fills a region with colour.
 Helpers (they create points from measures):
@@ -284,7 +284,16 @@ export function renderDiagram(spec) {
       case "polygon": {
         if (!Array.isArray(e.points) || e.points.length < 3) throw new DiagramError("polygon needs at least three named points.");
         const pts = e.points.map((n) => get(n, "polygon"));
-        shapes.push({ kind: "polygon", pts, fill: !!e.fill, dashed: !!e.dashed });
+        // Side labels: keys name the side by its two points, e.g. "AB".
+        const edgeLabels = [];
+        for (const [edge, text] of Object.entries(e.labels ?? {})) {
+          const key = String(edge);
+          let cut;
+          for (let i = 1; i < key.length && cut === undefined; i++) if (points.has(key.slice(0, i)) && points.has(key.slice(i))) cut = i;
+          if (cut === undefined) throw new DiagramError(`polygon labels: key '${edge}' must be a side written as its two point names, e.g. "AB".`);
+          edgeLabels.push({ a: points.get(edge.slice(0, cut)), b: points.get(edge.slice(cut)), text });
+        }
+        shapes.push({ kind: "polygon", pts, fill: !!e.fill, dashed: !!e.dashed, edgeLabels });
         drawn.push(`polygon ${e.points.join("")}`);
         break;
       }
@@ -357,7 +366,7 @@ export function renderDiagram(spec) {
 
   // Points created by a helper are vertices too: give each one a dot and its name unless it already has them.
   const labelled = new Set(shapes.filter((s) => s.kind === "point").map((s) => s.name));
-  for (const [name, p] of points) if (!labelled.has(name)) shapes.push({ kind: "point", p, label: name, show: false, auto: true });
+  for (const [name, p] of points) if (!labelled.has(name)) shapes.push({ kind: "point", p, name, label: name, show: false, auto: true });
 
   // ---- Frame: fit every shape, with equal scale on both axes.
   const axes = shapes.find((s) => s.kind === "axes");
@@ -401,6 +410,21 @@ export function renderDiagram(spec) {
     if (len < 1e-6) { dx = 0; dy = 1; } else { dx /= len; dy /= len; }
     return { x: X(p.x) + dx * gap, y: Y(p.y) - dy * gap };
   };
+  /** Where a length label goes: beside the middle of a-b, offset perpendicular to it, on the side away from `from`. */
+  const beside = (a, b, from, gap) => {
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, len = dist(a, b) || 1;
+    let nx = -(b.y - a.y) / len, ny = (b.x - a.x) / len;
+    if ((mx - from.x) * nx + (my - from.y) * ny < 0) { nx = -nx; ny = -ny; }
+    return { x: X(mx + (nx * gap) / scale), y: Y(my + (ny * gap) / scale) };
+  };
+  // A point is labelled automatically, so an explicit label element repeating that name at the same point replaces it instead of doubling it.
+  const explicitPointNames = new Set();
+  for (const e of elements) {
+    if (e.type !== "label" || typeof e.at !== "string") continue;
+    const pointEl = elements.find((x) => x.type === "point" && String(x.name) === e.at);
+    const own = pointEl ? plain(pointEl.label ?? pointEl.name) : plain(e.at);
+    if (plain(e.text) === own) explicitPointNames.add(e.at);
+  }
 
   // ---- Drawing, back to front.
   const INK = "#1f2328", SOFT = "#8c959f", PALE = "rgba(9,105,218,0.16)";
@@ -434,15 +458,19 @@ export function renderDiagram(spec) {
     }
     if (s.kind === "segment") {
       parts.push(seg(s));
-      if (s.label != null) { const m = away({ x: (s.a.x + s.b.x) / 2, y: (s.a.y + s.b.y) / 2 }, 14); addLabel(m.x, m.y, s.label, false); }
+      if (s.label != null) { const m = beside(s.a, s.b, { x: cx, y: cy }, 15); addLabel(m.x, m.y, s.label, false); }
     }
     if (s.kind === "angle") parts.push(angleMark(s));
+    if (s.kind === "polygon" && s.edgeLabels?.length) {
+      const g = { x: s.pts.reduce((t, p) => t + p.x, 0) / s.pts.length, y: s.pts.reduce((t, p) => t + p.y, 0) / s.pts.length };
+      for (const e of s.edgeLabels) { const m = beside(e.a, e.b, g, 16); addLabel(m.x, m.y, e.text, false); }
+    }
   }
   for (const s of shapes) {
     if (s.kind === "point" && (s.show || s.auto)) parts.push(`<circle cx="${X(s.p.x)}" cy="${Y(s.p.y)}" r="3.4" fill="${INK}"/>`);
   }
   for (const s of shapes) {
-    if (s.kind === "point" && (s.show || s.auto) && s.label != null) { const l = away(s.p, 13); addLabel(l.x, l.y, s.label, true); }
+    if (s.kind === "point" && (s.show || s.auto) && s.label != null && !explicitPointNames.has(s.name)) { const l = away(s.p, 13); addLabel(l.x, l.y, s.label, true); }
     if (s.kind === "angle" && s.label != null) {
       // On the bisector, just outside the arc.
       const u = unit(s.a, s.b), v = unit(s.c, s.b);
@@ -477,7 +505,11 @@ export function renderDiagram(spec) {
     return `<path d="M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} A ${r.toFixed(1)} ${r.toFixed(1)} 0 0 ${arcSweep({ ...s, center: s.b, from: s.a, to: s.c })} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}" fill="none" stroke="${INK}" stroke-width="1.6"/>`;
   }
 
-  // Two labels closer than LABEL_GAP are reported so that the tutor can nudge one with dx, dy.
+  // The same text twice on one spot is one label too many; drop the repeat. Different labels that overlap are reported.
+  for (let j = labels.length - 1; j >= 0; j--) {
+    const b = labels[j];
+    if (labels.some((a, i) => i < j && a.text === b.text && Math.abs(a.x - b.x) < 14 && Math.abs(a.y - b.y) < 14)) labels.splice(j, 1);
+  }
   let overlaps = 0;
   for (let i = 0; i < labels.length; i++) for (let j = i + 1; j < labels.length; j++) {
     const a = labels[i], b = labels[j];
@@ -486,7 +518,7 @@ export function renderDiagram(spec) {
     }
   }
 
-  const text = labels.map((l) => `<text x="${l.x.toFixed(1)}" y="${l.y.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-family="Georgia, 'Times New Roman', serif" font-size="16"${l.italic ? ' font-style="italic"' : ""} fill="${INK}">${esc(l.text)}</text>`).join("");
+  const text = labels.map((l) => `<text x="${l.x.toFixed(1)}" y="${l.y.toFixed(1)}" text-anchor="middle" dominant-baseline="middle" font-family="Georgia, 'Times New Roman', serif" font-size="16"${l.italic ? ' font-style="italic"' : ""} fill="${INK}" stroke="#ffffff" stroke-width="4" stroke-linejoin="round" paint-order="stroke">${esc(l.text)}</text>`).join("");
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Geometry diagram">${parts.join("")}${text}</svg>`;
   const summary = drawn.join("; ");
   return {

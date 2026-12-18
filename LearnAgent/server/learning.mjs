@@ -204,8 +204,12 @@ export function subjectBreakdown(assessment) {
 
 /** Level-weighted mastery per subject with a weak prior (0.5). */
 export function skillEstimates(db) {
-  const rows = db.prepare(`SELECT p.subject, p.level, at.correct FROM attempts at
-    JOIN problems p ON p.id = at.problem_id`).all();
+  const rows = db.prepare(`SELECT p.subject, p.level, at.correct, at.id FROM attempts at
+    JOIN problems p ON p.id = at.problem_id ORDER BY at.id`).all();
+  // The difficulty the learner is working at in each subject: the average level of their last 10 attempts there,
+  // or, with no attempts yet, the level implied by the mastery estimate (0 -> 1, 0.5 -> 3, 1 -> 5).
+  const recent = {};
+  for (const r of rows.slice().reverse()) (recent[r.subject] ??= []).length < 10 && recent[r.subject].push(r.level);
   const est = Object.fromEntries(SUBJECTS.map((s) => [s, { subject: s, w: 1, c: 0.5, attempts: 0 }]));
   for (const r of rows) {
     const e = est[r.subject];
@@ -214,7 +218,12 @@ export function skillEstimates(db) {
     e.c += r.correct === 1 ? r.level : 0;
     e.attempts++;
   }
-  return Object.values(est).map((e) => ({ subject: e.subject, mastery: +(e.c / e.w).toFixed(2), attempts: e.attempts }));
+  return Object.values(est).map((e) => {
+    const mastery = +(e.c / e.w).toFixed(2);
+    const levels = recent[e.subject] ?? [];
+    const working_level = levels.length ? Math.min(5, Math.max(1, Math.round(levels.reduce((s, l) => s + l, 0) / levels.length))) : Math.min(5, Math.max(1, Math.round(1 + mastery * 4)));
+    return { subject: e.subject, mastery, attempts: e.attempts, working_level };
+  });
 }
 
 export function recordDiagnosis(db, { problem_id, cause, note }) {

@@ -214,3 +214,20 @@ test("a turn that repeats the same tool call is aborted, logged, and the chat st
   assert.equal(await tutor.send(1, "hello again", () => {}), "Here is my reply.");
   assert.equal(session.aborted, 0);
 });
+
+test("a turn that ends without any reply text is reported as an error", async () => {
+  const { Tutor } = await import("../server/tutor.mjs");
+  const db = seed();
+  db.prepare("INSERT INTO plan_items (id, plan_id, week, day, date, type, topic) VALUES (5, 1, 1, 1, '2026-01-01', 'lesson', 'Volumes')").run();
+  db.prepare("INSERT INTO chats (id, mode, ref_id, title) VALUES (1, 'lesson', 5, 't')").run();
+  const tutor = new Tutor(db);
+  // A session that ends the turn after a tool call without ever writing a message.
+  const listeners = new Map();
+  tutor.sessions.set(1, {
+    send: async () => { for (const fn of listeners.get("tool.execution_start") ?? []) fn({ data: { toolName: "get_learner_summary", arguments: {} } }); for (const fn of listeners.get("session.idle") ?? []) fn({}); },
+    abort: async () => {},
+    on: (ev, fn) => { listeners.set(ev, [...(listeners.get(ev) ?? []), fn]); return () => {}; },
+  });
+  await assert.rejects(tutor.send(1, "hello", () => {}), /ended its reply without writing anything/);
+  assert.ok(!tutor.busy.has(1));
+});
